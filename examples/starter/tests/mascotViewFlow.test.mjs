@@ -55,6 +55,8 @@ const names = [
   "cancelSettle",
   "cancelCloseFit",
   "sameRect",
+  "handleMascotWindowMoved",
+  "handleMascotWindowResized",
 ];
 const functions = ast.statements
   .filter((s) => ts.isFunctionDeclaration(s) && names.includes(s.name?.text))
@@ -156,7 +158,10 @@ function makeHarness(rect, frames, overrides = {}) {
     `
 let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = ${menuRadius},
     menuItemSize = 44, MENU_PAD = 8, SETTLE_DELAY_MS = 500;
-let anchorRect = null, physSize = { width: 0, height: 0 }, fitRectPhys = null;
+let anchorRect = null, physSize = { width: 0, height: 0 };
+let mascotScreenLogical = null, winSizeLogical = null;
+let pendingPos = null, pendingSize = null, pendingAt = 0;
+const PENDING_RECONCILE_MS = 2000, PX_EPSILON = 0.75;
 let bubbleAnchorEl, badgeAnchorEl;
 let fitChain = Promise.resolve(), settleTimer = null, closeFitTimer = null;
 let fitState = "open", menuOpen = true;
@@ -176,6 +181,14 @@ ${compiled}
 return {
   applyWindowFit, scheduleReClamp, closeMenu, scheduleCollapseFit, gesture,
   state: () => ({ menuOpen, fitState, anchorRect }),
+  geom: () => ({
+    mascotScreen: mascotScreenLogical && { ...mascotScreenLogical },
+    winSize: winSizeLogical && { ...winSizeLogical },
+    pendingPos: pendingPos && { ...pendingPos },
+    pendingSize: pendingSize && { ...pendingSize },
+  }),
+  moved: (p) => handleMascotWindowMoved(p),
+  resized: (p) => handleMascotWindowResized(p),
   done: () => fitChain,
   setMenuOpen: (v) => { menuOpen = v; },
   setFitState: (v) => { fitState = v; },
@@ -321,6 +334,173 @@ test("fits never re-read the OS after boot: WM tears cannot reach the fit math",
     { position: h.reads.position, size: h.reads.size },
     readsAfterBoot,
     "still no OS reads",
+  );
+});
+
+test("FIFO delayed collapse-size cannot teleport a re-open (round-5 probe)", async () => {
+  // Round-5 probe scenario: boot collapsed at (1144,696) -> open applied
+  // (920,512,360x288) -> the DELAYED resize event of the previous collapse
+  // (112x104) delivered before the duplicate open fit. The old event-cache
+  // wrote the stale size into the tracked rect and the duplicate fit
+  // teleported to (796,328). Pending correlation must ignore the stale
+  // echo, the duplicate must be a no-op, and the collapse must land at
+  // (1044,696) — the spot the user opened at.
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+
+  await h.api.applyWindowFit("open");
+  assert.deepEqual({ ...h.rect }, { x: 920, y: 512, width: 360, height: 288 });
+
+  // Delayed stale resize of the PREVIOUS collapse arrives first.
+  await h.api.resized({ width: 112, height: 104 });
+  assert.deepEqual(
+    h.api.geom().winSize,
+    { w: 360, h: 288 },
+    "stale echo ignored while our resize is unconfirmed"
+  );
+
+  await h.api.applyWindowFit("open"); // the $effect's duplicate
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 920, y: 512, width: 360, height: 288 },
+    "duplicate open does not teleport",
+  );
+
+  // The delayed events of the open itself arrive: position, then size.
+  await h.api.moved({ x: 920, y: 512 });
+  await h.api.resized({ width: 360, height: 288 });
+  assert.equal(h.api.geom().pendingPos, null, "move confirmed");
+  assert.equal(h.api.geom().pendingSize, null, "resize confirmed");
+
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed");
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 1044, y: 696, width: 112, height: 104 },
+    "collapse lands at the opened spot (no drift)",
+  );
+  for (const f of h.frames) {
+    assert.ok(f.fullyInside, `mascot clipped at ${f.phase}: ${JSON.stringify(f)}`);
+  }
+});
+
+test("reverse FIFO order: delayed stale move before the open's resize is ignored", async () => {
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("open");
+  assert.deepEqual({ ...h.rect }, { x: 920, y: 512, width: 360, height: 288 });
+
+  // Delayed stale MOVE of the previous collapse arrives first.
+  await h.api.moved({ x: 1144, y: 696 });
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 1052, y: 704 },
+    "stale move echo ignored (mascot stays at the opened spot)"
+  );
+
+  await h.api.applyWindowFit("open");
+  assert.deepEqual({ ...h.rect }, { x: 920, y: 512, width: 360, height: 288 });
+
+  await h.api.moved({ x: 920, y: 512 });
+  await h.api.resized({ width: 360, height: 288 });
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed");
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 1044, y: 696, width: 112, height: 104 },
+    "collapse lands at the opened spot",
+  );
+});
+
+test("fast open->close with interleaved stale events ends collapsed at the opened spot", async () => {
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+
+  await h.api.applyWindowFit("open");
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed"); // close races before any event
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 1044, y: 696, width: 112, height: 104 },
+    "close overrides the open",
+  );
+
+  // Stale events of the open arrive after the close: must be ignored (they
+  // disagree with the close's pending applies), then the close's own events
+  // confirm.
+  await h.api.moved({ x: 920, y: 512 });
+  await h.api.resized({ width: 360, height: 288 });
+  assert.deepEqual({ ...h.rect }, { x: 1044, y: 696, width: 112, height: 104 });
+  await h.api.moved({ x: 1044, y: 696 });
+  await h.api.resized({ width: 112, height: 104 });
+  assert.equal(h.api.geom().pendingPos, null, "close move confirmed");
+  assert.equal(h.api.geom().pendingSize, null, "close resize confirmed");
+  assert.deepEqual({ ...h.rect }, { x: 1044, y: 696, width: 112, height: 104 });
+});
+
+test("confirmed external move rides the mascot and survives the settle", async () => {
+  // Positive control from the round-5 probe: a settled external move to
+  // (400,400) must be preserved (the reconcile re-fit finds nothing to do).
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed"); // boot fit: collapsed in place
+
+  // While our own apply is unconfirmed, external moves are deferred (the
+  // echo may still be in flight; bounded by PENDING_RECONCILE_MS). The OS
+  // applies the move regardless — model it on the harness rect.
+  h.rect.x = 400;
+  h.rect.y = 400;
+  await h.api.moved({ x: 400, y: 400 });
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 408, y: 408 },
+    "external move deferred while our own apply is unconfirmed",
+  );
+
+  // The echo of our own apply confirms it; later moves are external.
+  await h.api.moved({ x: 400, y: 400 });
+  await h.api.resized({ width: 112, height: 104 });
+  assert.equal(h.api.geom().pendingPos, null);
+  assert.equal(h.api.geom().pendingSize, null);
+
+  await h.api.moved({ x: 400, y: 400 });
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 408, y: 408 },
+    "mascot rides with the externally moved window",
+  );
+  h.api.scheduleReClamp();
+  await sleep(SETTLE_DELAY + 200);
+  await h.api.done();
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 400, y: 400, width: 112, height: 104 },
+    "reconcile re-fit keeps the external position",
+  );
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 408, y: 408 },
+    "mascot stays at the external spot",
   );
 });
 

@@ -57,6 +57,7 @@ const names = [
   "sameRect",
   "handleMascotWindowMoved",
   "handleMascotWindowResized",
+  "rideTo",
 ];
 const functions = ast.statements
   .filter((s) => ts.isFunctionDeclaration(s) && names.includes(s.name?.text))
@@ -91,6 +92,10 @@ function makeHarness(rect, frames, overrides = {}) {
   const menuRadius = overrides.menuRadius ?? BASE.radius;
   let api;
   const reads = { position: 0, size: 0, poison: false };
+  /** When enabled, the native calls fire the correlation handlers
+   *  immediately after mutating the rect — modelling a WM whose event
+   *  arrives BEFORE the IPC promise resolves (early ACK). */
+  const ackOnNative = { move: false, resize: false };
   const snapshot = (phase) => {
     const local = {
       x: (rect.width - 96) / 2,
@@ -125,11 +130,13 @@ function makeHarness(rect, frames, overrides = {}) {
       rect.width = s.width;
       rect.height = s.height;
       snapshot("setSize: after (before move)");
+      if (ackOnNative.resize) void api.resized({ width: rect.width, height: rect.height });
     },
     setPosition: async (p) => {
       rect.x = p.x;
       rect.y = p.y;
       snapshot("setPosition: after");
+      if (ackOnNative.move) void api.moved({ x: rect.x, y: rect.y });
     },
   };
   class Size {
@@ -161,7 +168,8 @@ let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = ${menu
 let anchorRect = null, physSize = { width: 0, height: 0 };
 let mascotScreenLogical = null, winSizeLogical = null;
 let pendingPos = null, pendingSize = null, pendingAt = 0;
-const PENDING_RECONCILE_MS = 2000, PX_EPSILON = 0.75;
+let prevPos = null, prevSize = null, deferredMove = null;
+const PENDING_RECONCILE_MS = 150, PX_EPSILON = 0.75;
 let bubbleAnchorEl, badgeAnchorEl;
 let fitChain = Promise.resolve(), settleTimer = null, closeFitTimer = null;
 let fitState = "open", menuOpen = true;
@@ -206,7 +214,7 @@ return {
     setTimeout,
     clearTimeout,
   );
-  return { api, rect, frames, reads };
+  return { api, rect, frames, reads, ackOnNative };
 }
 
 test("animated close defers the collapse flip to the end of the wave", async () => {
@@ -501,6 +509,84 @@ test("confirmed external move rides the mascot and survives the settle", async (
     h.api.geom().mascotScreen,
     { x: 408, y: 408 },
     "mascot stays at the external spot",
+  );
+});
+
+test("early ACK (event before the IPC promise resolves) confirms the pending", async () => {
+  // Round-6 probe: with the pending registered only AFTER the natives, an
+  // event arriving before the promise resolved was treated as external and
+  // the pending then never confirmed. Registering the pending BEFORE the
+  // native calls makes the early ACK correlate: it confirms the pending,
+  // and a later external move is accepted normally.
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+  h.ackOnNative.move = true;
+  h.ackOnNative.resize = true;
+
+  await h.api.applyWindowFit("open");
+  await sleep(20); // the ACK handler resolves on its own microtask
+  assert.deepEqual({ ...h.rect }, { x: 920, y: 512, width: 360, height: 288 });
+  assert.equal(h.api.geom().pendingPos, null, "early ACK confirmed the move");
+  assert.equal(h.api.geom().pendingSize, null, "early ACK confirmed the resize");
+
+  // A later external move is accepted normally (rides; the open-sized
+  // window's pin applies: (360-96)/2 = 132, 288-96 = 192).
+  h.rect.x = 400;
+  h.rect.y = 400;
+  await h.api.moved({ x: 400, y: 400 });
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 532, y: 592 },
+    "external move after early-ACK is accepted",
+  );
+});
+
+test("missing ACK: a late external move is not lost and reconciles", async () => {
+  // Round-6 probe, FAIL case: with the ACK never arriving, the pendings
+  // stayed and a late external move was ignored even after the reconcile
+  // timeout, so the next open drifted. Now: the handler defers the external
+  // move (never loses it), the pending times out (checked on event entry
+  // and fit entry), and the deferred move is applied — the next open fits
+  // from the moved spot.
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+
+  await h.api.applyWindowFit("open");
+  assert.deepEqual({ ...h.rect }, { x: 920, y: 512, width: 360, height: 288 });
+
+  // External move with NO ACK ever arriving: deferred, not lost.
+  h.rect.x = 400;
+  h.rect.y = 400;
+  await h.api.moved({ x: 400, y: 400 });
+  assert.equal(
+    h.api.geom().pendingPos !== null || h.api.geom().pendingSize !== null,
+    true,
+    "own operation still pending (not yet timed out)",
+  );
+
+  // Past PENDING_RECONCILE_MS (150ms in the harness) the pendings are
+  // dropped on the next event/fit entry and the deferred move is applied.
+  await sleep(220);
+  await h.api.applyWindowFit("open");
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 532, y: 592 },
+    "deferred external move honoured after the reconcile timeout",
+  );
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 400, y: 400, width: 360, height: 288 },
+    "open fits from the moved spot (no drift to the stale position)",
   );
 });
 

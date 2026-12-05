@@ -9,7 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **Collapsed mascot window bounds (MEGA-240)** — the mascot window no longer keeps the open-menu-sized transparent rect around the collapsed icon. The starter now fits the window bounds to the VISIBLE content per state: collapsed = icon-sized union (mascot + visible bubble/badge), open = menu-arc union, so the invisible margin can no longer overlap or block neighbouring apps even where K10 passthrough toggling misbehaves (Windows/WebView2 has no per-pixel alpha hit-test — tauri#2090, wails#6088 — and toggling `WS_EX_TRANSPARENT|WS_EX_LAYERED` glitches composition — tauri#15947). The menu-open grow happens before the spawn wave; the collapse shrink waits for the closing wave (`getTotalAnimationDuration`, now exported) so the converging discs never clip. There is NO clamp-compensating content translate (proving round 3: it clipped the menu arc at screen edges and drifted re-fits on async window managers): the fit clamps the whole window into the work area and the mascot rides with it — all menu discs stay inside the clamped window, and near a work-area edge the icon yields like any OS window, never clipped. Fits compute from the view's own geometry state — the rendered mascot screen position plus the window size, tracked as two individually-consistent fields — and never re-read the OS after the boot sample (async WMs serve torn position/size pairs; state-driven fits make tears structurally impossible on the toggle path). Window events (`onMoved`/`onResized`) are correlated against the pending own applies: a matching payload confirms the operation, stale echoes of a previous operation are ignored, an external move racing an unconfirmed own operation is deferred (never lost) and applied when the correlation resolves; an own operation unconfirmed for 2 s is considered lost and event reconciliation reopens. With Tauri 2's separate `setSize`/`setPosition` an unclamped shrink repositions the icon within the window for one frame (bounded, never clipped). Fits are queued (`queueFit`) and idempotent; the boot fit, post-drag/monitor settle, and bubble/badge visibility changes all run through the same path. Starter-local: `demoWindowFit` gained `state` + `extraRects`; `clampFixedWindow` was removed (the settle re-fit subsumes it).
+
+### Changed
+
+- Dependency updates: tauri/tauri-build 2.11.6/2.6.3 → 2.13.0/2.8.0, `@tauri-apps/api` + `@tauri-apps/cli` → 2.13.0, svelte 5.57.1 → 5.60.2, vite 8.3.0 → 8.4.1, `@sveltejs/vite-plugin-svelte` 7.3.0 → 7.3.3. Adaptations: `bridge.onScaleChange` normalizes `size` back to a plain rect (@tauri-apps/api ≥2.13 revives it into a `PhysicalSize` instance with a `type` discriminator); the vitest setup stubs `Element.prototype.animate` (jsdom has no WAAPI; svelte ≥5.60 runs `transition:` directives through it).
 
 ## [0.3.0] — 2026-10-09
 

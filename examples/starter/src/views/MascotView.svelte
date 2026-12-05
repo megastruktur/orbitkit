@@ -10,6 +10,8 @@
     createPark,
     createRoam,
     emitMenuAction,
+    DEFAULT_STAGGER,
+    getTotalAnimationDuration,
     mascotMonitor,
     onBadge,
     onMascotState,
@@ -24,6 +26,7 @@
     type PassthroughController,
     type ParkHandle,
     type RectEdges,
+    type Rect,
     type RoamHandle,
   } from "@orbitkit/ui";
   import {
@@ -32,7 +35,7 @@
     LogicalSize,
     PhysicalPosition,
   } from "@tauri-apps/api/window";
-  import { demoWindowFit, clampFixedWindow } from "../lib/windowFit";
+  import { demoWindowFit } from "../lib/windowFit";
   import {
     gatedMascotState,
     nextBadgeCount,
@@ -88,16 +91,65 @@
   let parkHandle: ParkHandle | null = null;
   /** K9 monitor payload cache: roam zone + park corner read it synchronously. */
   let monitorCache: Awaited<ReturnType<typeof mascotMonitor>> | null = null;
-  /** Mascot window size in physical px, cached once (fixed Design-B window). */
-  let physSize = { width: 0, height: 0 };
-  /** K7 arc-anchor: mascot bounds in window coordinates (post-fit). */
+  /** Mascot window size in physical px, refreshed after every fit (roam
+   *  zone + park corner clamp against the CURRENT window, which now changes
+   *  size between menu states). */
+  let physSize = $state({ width: 0, height: 0 });
+  /** Content state the window bounds currently follow: "open" keeps the
+   *  menu-arc union sized window, "collapsed" the icon-sized one. Deliberately
+   *  NOT flipped synchronously with `menuOpen`: on close it stays "open" until
+   *  the closing wave has finished so the flying discs never clip. */
+  let fitState: "open" | "collapsed" = $state("collapsed");
+  /** K7 arc-anchor: mascot bounds in window coordinates. */
   let anchorRect = $state<AnchorRect | null>(null);
-  /** Work-area-clamp compensation translate (logical px); zero unless the
-   *  work area forces the window off its ideal position. */
-  let contentShift = $state<{ x: number; y: number }>({ x: 0, y: 0 });
 
   let menuWrapEl: HTMLElement | undefined = $state();
   let mascotEl: HTMLElement | undefined = $state();
+  let bubbleAnchorEl: HTMLElement | undefined = $state();
+  let badgeAnchorEl: HTMLElement | undefined = $state();
+
+  /** Serialized fit queue: fits read the live window rect + DOM, so two
+   *  concurrent fits would compute against stale geometry. */
+  let fitChain: Promise<void> = Promise.resolve();
+  /** Pending post-close-wave collapse fit (see closeMenu). */
+  let closeFitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // --- Geometry state (proving round 4/5) ---------------------------------
+  // Tracked as TWO independent, individually-consistent fields instead of a
+  // window rect: the rendered mascot screen position and the window size.
+  // Fits reconstruct the window rect from them analytically (pin math), so
+  // no event can ever produce a torn position/size mix:
+  // - our own applies write both fields together (analytically);
+  // - onMoved re-derives only the position (payload + current pin);
+  // - onResized writes only the size (the pin keeps the mascot at its
+  //   screen spot by construction).
+  // Delayed echoes of PREVIOUS operations are filtered by pending
+  // correlation: events matching what we last asked for confirm it, events
+  // that disagree while an own operation is unconfirmed are stale and
+  // ignored; after PENDING_RECONCILE_MS an unconfirmed own operation is
+  // considered lost and events are accepted again (bounded reconciliation).
+  let mascotScreenLogical: Point | null = null;
+  let winSizeLogical: { w: number; h: number } | null = null;
+  let pendingPos: Point | null = null;
+  let pendingSize: { w: number; h: number } | null = null;
+  let pendingAt = 0;
+  /** The origin/size applied by the PREVIOUS own operation — payloads
+   *  matching them are stale echoes, not external moves. */
+  let prevPos: Point | null = null;
+  let prevSize: { w: number; h: number } | null = null;
+  /** An external move that raced an unconfirmed own operation; applied as
+   *  soon as the correlation resolves (never lost). */
+  let deferredMove: Point | null = null;
+  /** Bumped on EVERY accepted geometry change (own analytic writes, external
+   *  event accepts, deferred-ride applications). A fit captures the version
+   *  it computed from and refuses to write its result if newer events have
+   *  superseded it — an in-flight fit can never clobber a newer external
+   *  move (review round 8). */
+  let geomVersion = 0;
+  /** An own move/resize unconfirmed for this long is considered lost. */
+  const PENDING_RECONCILE_MS = 2000;
+  /** Sub-pixel tolerance for logical↔physical conversions. */
+  const PX_EPSILON = 0.75;
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -108,30 +160,236 @@
     }
   }
 
+  function cancelCloseFit(): void {
+    if (closeFitTimer) {
+      clearTimeout(closeFitTimer);
+      closeFitTimer = null;
+    }
+  }
+
+  function sameRect(a: Rect, b: Rect): boolean {
+    return (
+      a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+    );
+  }
+
+  /** Places the tracked mascot at the screen position implied by a window
+   *  origin and the CURRENT tracked window size (the mascot rides). */
+  function rideTo(origin: Point): void {
+    if (winSizeLogical === null || mascotScreenLogical === null) return;
+    const pin = {
+      x: (winSizeLogical.w - mascotSize) / 2,
+      y: winSizeLogical.h - mascotSize,
+    };
+    mascotScreenLogical = { x: origin.x + pin.x, y: origin.y + pin.y };
+    geomVersion += 1;
+    scheduleReClamp();
+  }
+
   /**
-   * K9 fitContent under Design B (see src/lib/windowFit.ts): applied ONCE at
-   * boot. Sizes and positions the window to the fixed open-menu content rect
-   * (mascot screen position preserved), records the work-area clamp
-   * compensation and the — from then on constant — arc anchor. Menu
-   * open/close never calls this: transitions are content-only.
+   * onMoved handler (physical payload). Correlates against our pending
+   * applies: a payload matching the pending position confirms it (early
+   * ACKs included — the pending is registered BEFORE the native calls); a
+   * payload matching the PREVIOUS applied origin is a stale echo of that
+   * operation and is ignored; anything else while an own operation is
+   * unconfirmed is an external move racing us — it is saved as the deferred
+   * external move (never lost) and applied as soon as the correlation
+   * resolves. With nothing pending the move is external: the mascot rides.
+   * An own operation unconfirmed for PENDING_RECONCILE_MS is considered
+   * lost (checked on every event entry and at fit entry).
    */
-  async function applyFixedWindowFit(): Promise<void> {
+  async function handleMascotWindowMoved(payload: { x: number; y: number }): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (mascotScreenLogical === null || winSizeLogical === null) return;
+    const scale = await getCurrentWindow().scaleFactor();
+    const x = payload.x / scale;
+    const y = payload.y / scale;
+    const matches = (p: Point) =>
+      Math.abs(p.x - x) <= PX_EPSILON && Math.abs(p.y - y) <= PX_EPSILON;
+    if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+      // Own operation unconfirmed for too long: treat as lost and reopen
+      // external reconciliation, applying any deferred external move.
+      pendingPos = null;
+      pendingSize = null;
+      if (deferredMove) {
+        rideTo(deferredMove);
+        deferredMove = null;
+      }
+    }
+    if (pendingPos) {
+      if (matches(pendingPos)) {
+        // ACK of our own move (early ACKs included): the OS committed this
+        // origin — sync the tracked position exactly.
+        mascotScreenLogical = {
+          x: pendingPos.x + (winSizeLogical.w - mascotSize) / 2,
+          y: pendingPos.y + winSizeLogical.h - mascotSize,
+        };
+        pendingPos = null;
+        if (!pendingSize && deferredMove) {
+          rideTo(deferredMove); // a racing external move is applied now
+          deferredMove = null;
+          geomVersion += 1;
+        }
+        return;
+      }
+      if (prevPos && matches(prevPos)) {
+        return; // stale echo of the PREVIOUS operation — ignore entirely
+      }
+      // External move racing our unconfirmed operation: save, never lose.
+      deferredMove = { x, y };
+      scheduleReClamp();
+      return;
+    }
+    if (pendingSize) {
+      // Our resize is still unconfirmed; this move cannot confirm it.
+      if (prevPos && matches(prevPos)) {
+        return; // stale echo of the previous operation
+      }
+      deferredMove = { x, y };
+      scheduleReClamp();
+      return;
+    }
+    // Nothing pending: external move — the mascot rides; the newest
+    // external position wins over any deferred one.
+    rideTo({ x, y });
+    deferredMove = null;
+  }
+
+  /**
+   * onResized handler (physical payload). Symmetric to the move handler:
+   * confirms a pending own resize, ignores stale echoes of the previous
+   * operation, defers external resizes racing an own operation (bounded),
+   * and accepts external resizes when nothing is pending. The mascot's
+   * screen position does not depend on the window size.
+   */
+  async function handleMascotWindowResized(payload: {
+    width: number;
+    height: number;
+  }): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (mascotScreenLogical === null || winSizeLogical === null) return;
+    const scale = await getCurrentWindow().scaleFactor();
+    const w = payload.width / scale;
+    const h = payload.height / scale;
+    const matches = (p: { w: number; h: number }) =>
+      Math.abs(p.w - w) <= PX_EPSILON && Math.abs(p.h - h) <= PX_EPSILON;
+    if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+      pendingPos = null;
+      pendingSize = null;
+    }
+    if (pendingSize) {
+      if (matches(pendingSize)) {
+        // ACK of our own resize (early ACKs included): the OS committed this
+        // size — sync the tracked size exactly.
+        winSizeLogical = { w: pendingSize.w, h: pendingSize.h };
+        pendingSize = null;
+        if (!pendingPos && deferredMove) {
+          rideTo(deferredMove);
+          deferredMove = null;
+          geomVersion += 1;
+        }
+        return;
+      }
+      if (prevSize && matches(prevSize)) {
+        return; // stale echo of the PREVIOUS operation
+      }
+      deferredMove = { x: deferredMove?.x ?? mascotScreenLogical.x - (winSizeLogical.w - mascotSize) / 2, y: deferredMove?.y ?? mascotScreenLogical.y - (winSizeLogical.h - mascotSize) };
+      scheduleReClamp();
+      return;
+    }
+    winSizeLogical = { w, h };
+    geomVersion += 1;
+    scheduleReClamp();
+  }
+
+  /**
+   * MEGA-240: sizes and positions the window to the CURRENT content state
+   * ("open" menu-arc union / "collapsed" mascot + visible bubble/badge),
+   * keeping the mascot's screen position identical unless the work-area
+   * clamp moves it (the mascot then rides with the window and yields to the
+   * edge like any OS window — no content translate; proving round 3 showed
+   * a compensating translate both clips the menu arc at screen edges and
+   * drifts re-fits). Idempotent: a fit that would not change the window
+   * makes no native calls.
+   *
+   * Proving rounds 4-6: the fit computes from the view's OWN geometry state
+   * (`mascotScreenLogical` + `winSizeLogical` — the reconstructed rect is
+   * analytically consistent by construction) and NEVER from a fresh OS
+   * read — async WMs serve torn position/size pairs. The OS is read exactly
+   * once at boot. Expected operations are REGISTERED BEFORE the native
+   * calls (early ACKs correlate correctly; errors/partial applies drop the
+   * pending and reconcile from events), external moves racing an own
+   * operation are saved as the deferred external move (never lost), and an
+   * own operation unconfirmed for PENDING_RECONCILE_MS is treated as lost
+   * on event and fit entry.
+   */
+  async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (gesture.isDragged) return; // the post-drop settle re-fits
     const win = getCurrentWindow();
     try {
-      const [pos, inner, scale, monitor] = await Promise.all([
-        win.outerPosition(),
-        win.innerSize(),
-        win.scaleFactor(),
-        mascotMonitor(),
-      ]);
-      const wa = monitor.workArea;
-      const fit = demoWindowFit({
-        window: {
+      const scale = await win.scaleFactor();
+      if (mascotScreenLogical === null || winSizeLogical === null) {
+        // Boot only: the window has existed since before this view mounted,
+        // its state is long-settled. Later geometry comes from events.
+        const [pos, inner] = await Promise.all([
+          win.outerPosition(),
+          win.innerSize(),
+        ]);
+        winSizeLogical = {
+          w: inner.width / scale,
+          h: inner.height / scale,
+        };
+        mascotScreenLogical = {
+          x: pos.x / scale + (winSizeLogical.w - mascotSize) / 2,
+          y: pos.y / scale + winSizeLogical.h - mascotSize,
+        };
+        prevPos = {
           x: pos.x / scale,
           y: pos.y / scale,
-          width: inner.width / scale,
-          height: inner.height / scale,
-        },
+        };
+        prevSize = {
+          w: winSizeLogical.w,
+          h: winSizeLogical.h,
+        };
+      }
+      // Own operations unconfirmed for too long are considered lost: reopen
+      // external event reconciliation and honour a deferred external move.
+      if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+        pendingPos = null;
+        pendingSize = null;
+        if (deferredMove) {
+          const pin = {
+            x: (winSizeLogical.w - mascotSize) / 2,
+            y: winSizeLogical.h - mascotSize,
+          };
+          mascotScreenLogical = {
+            x: deferredMove.x + pin.x,
+            y: deferredMove.y + pin.y,
+          };
+          deferredMove = null;
+        }
+      }
+      // Reconstruct the current window rect analytically from the tracked
+      // state — always a consistent pair, immune to event ordering.
+      const pinNow = {
+        x: (winSizeLogical.w - mascotSize) / 2,
+        y: winSizeLogical.h - mascotSize,
+      };
+      const cur = {
+        x: mascotScreenLogical.x - pinNow.x,
+        y: mascotScreenLogical.y - pinNow.y,
+        width: winSizeLogical.w,
+        height: winSizeLogical.h,
+      };
+      // The geometry version this fit is based on: if newer accepted events
+      // (an external move riding with the window) arrive while our natives
+      // are in flight, our post-await writes must NOT clobber them.
+      const gen = geomVersion;
+      const monitor = await mascotMonitor();
+      const wa = monitor.workArea;
+      const fit = demoWindowFit({
+        window: cur,
         workArea: {
           x: wa.x / monitor.scaleFactor,
           y: wa.y / monitor.scaleFactor,
@@ -143,59 +401,103 @@
         radius: menuRadius,
         itemSize: menuItemSize,
         menuPad: MENU_PAD,
+        state,
+        extraRects: contentRects(),
       });
-      await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-      await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
-      contentShift = fit.shift;
-      // AnchorRect in the fixed window coords (post-shift); constant across
-      // open/close because the window never changes again.
+      const unchanged = sameRect(fit.window, cur);
+      // AnchorRect in the fitted window coords; the RadialMenu reads it
+      // reactively when it mounts.
       anchorRect = fit.anchor;
+      if (!unchanged) {
+        // Two native calls; either order keeps the mascot fully inside at
+        // the intermediate boundary: growing around the pin enlarges the
+        // window that already contains it; shrinking after the move keeps
+        // the old (larger) window around the moved pin. The mascot rides —
+        // there is no content translate to clip or drift.
+        // The expected operation is REGISTERED BEFORE the calls so an early
+        // ACK correlates; prev* switches to the just-applied geometry so the
+        // PREVIOUS operation's late echo is filtered; on error the tracked
+        // state keeps its pre-fit values and the pendings are dropped (the
+        // events of a partial apply reconcile the remainder).
+        // The PREVIOUS operation's expected geometry (its pending if still
+        // unconfirmed, else the current applied rect) — payloads matching it
+        // are stale echoes of that operation, not external moves.
+        prevPos = pendingPos ?? { x: cur.x, y: cur.y };
+        prevSize = pendingSize ?? { w: cur.width, h: cur.height };
+        pendingPos = { x: fit.window.x, y: fit.window.y };
+        pendingSize = { w: fit.window.width, h: fit.window.height };
+        pendingAt = Date.now();
+        try {
+          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        } catch (err) {
+          pendingPos = null;
+          pendingSize = null;
+          scheduleReClamp();
+          throw err;
+        }
+        if (gen === geomVersion) {
+          // No newer accepted event during the natives: land our analytic
+          // state. Otherwise a newer external move (or fit) already owns the
+          // tracked state — keep it; the settle re-fits from it.
+          winSizeLogical = { w: fit.window.width, h: fit.window.height };
+          mascotScreenLogical = {
+            x: fit.window.x + fit.anchor.x,
+            y: fit.window.y + fit.anchor.y,
+          };
+          geomVersion += 1;
+        }
+      }
+      const outer = await win.outerSize();
+      physSize = { width: outer.width, height: outer.height };
     } catch (err: unknown) {
-      console.error("[MascotView] fixed window fit failed:", err);
+      console.error("[MascotView] window fit failed:", err);
     }
   }
 
-  /**
-   * One-shot work-area re-clamp after a native drag or a monitor/scale
-   * change (never on menu open/close, and skipped while the menu is open):
-   * moves the WINDOW (setPosition only) so the fixed rect is fully inside
-   * the work area. The mascot is pinned at its constant window-local
-   * position and moves with the window — the accepted behaviour near edges.
-   * contentShift/anchorRect are boot-constant and are deliberately NOT
-   * touched here (a shift update desyncs the arc anchor from the mascot and
-   * accumulates across drags).
-   */
-  async function reClampWindow(): Promise<void> {
-    if (menuOpen) return;
-    const win = getCurrentWindow();
-    try {
-      const [pos, inner, scale, monitor] = await Promise.all([
-        win.outerPosition(),
-        win.innerSize(),
-        win.scaleFactor(),
-        mascotMonitor(),
-      ]);
-      const wa = monitor.workArea;
-      const clamped = clampFixedWindow(
-        {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: inner.width / scale,
-          height: inner.height / scale,
-        },
-        {
-          x: wa.x / monitor.scaleFactor,
-          y: wa.y / monitor.scaleFactor,
-          width: wa.width / monitor.scaleFactor,
-          height: wa.height / monitor.scaleFactor,
-        }
-      );
-      if (clamped.x === pos.x / scale && clamped.y === pos.y / scale) return;
-      await win.setPosition(new LogicalPosition(clamped.x, clamped.y));
-    } catch (err: unknown) {
-      console.error("[MascotView] window re-clamp failed:", err);
-    }
+  /** Queues a fit; fits run strictly sequentially against live geometry. */
+  function queueFit(state: "open" | "collapsed"): Promise<void> {
+    fitChain = fitChain.then(() => applyWindowFit(state));
+    return fitChain;
   }
+
+  /**
+   * Visible transient content rects (speech bubble, badge) in current-window
+   * logical coords, stripped of the applied content shift so the fit math
+   * sees the unshifted layout the pin describes. Empty when nothing
+   * transient is rendered (hidden anchors collapse to 0×0).
+   */
+  function contentRects(): Rect[] {
+    const rects: Rect[] = [];
+    for (const el of [bubbleAnchorEl, badgeAnchorEl]) {
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      rects.push({
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+      });
+    }
+    return rects;
+  }
+
+  // MEGA-240: the window bounds follow the visible content — re-fit whenever
+  // the target state or a visible transient (bubble/badge mount/unmount)
+  // changes. Menu-open grows via toggleMenu (which awaits the fit before the
+  // wave mounts); menu-close shrinks via scheduleCollapseFit flipping
+  // `fitState` after the wave. Fits are queued and idempotent, so duplicate
+  // triggers are no-ops.
+  $effect(() => {
+    if (!fitContentEnabled) return;
+    void fitState;
+    void bubbleVisible;
+    void badgeCount;
+    void bubbleAnchorEl;
+    void badgeAnchorEl;
+    void queueFit(fitState);
+  });
 
   /** Debounced settle: resets on every window move/scale event, so during a
    *  native drag (continuous moves) it only fires after the LAST move — the
@@ -206,17 +508,24 @@
     settleTimer = setTimeout(() => {
       settleTimer = null;
       if (gesture.isDragged) return;
-      void reClampWindow();
+      if (menuOpen) return;
+      // The settle re-fit subsumes the old window-only re-clamp: it re-fits
+      // the CURRENT state from the dropped window rect (work-area clamp
+      // included) and applies any fit a drag-close deferred.
+      void queueFit(fitState);
     }, SETTLE_DELAY_MS);
   }
 
   async function toggleMenu() {
-    // Design B: content-only transition. The fixed window already fits the
-    // open menu; no setSize/setPosition on either path (no compositor
-    // size/origin race, no mascot blink).
     if (!menuOpen) {
       // demo-b2: the park item label follows the parked state.
       activeMenuConfig = withParkLabel(parked);
+      cancelCloseFit(); // a pending post-close shrink must not fire mid-open
+      // MEGA-240: grow the window to the open-menu union BEFORE the spawn
+      // wave mounts, so the wave plays inside its final bounds. The
+      // compensated swap keeps the pinned mascot visually fixed.
+      if (fitContentEnabled) await queueFit("open");
+      fitState = "open";
       menuOpen = true;
     } else {
       closeMenu(false);
@@ -250,9 +559,53 @@
     if (instant) {
       activeMenuConfig = { ...config.menu, animation: "none" };
     }
-    // The RadialMenu plays its close wave inside the fixed transparent
-    // window; the window itself never moves or resizes.
+    // The RadialMenu plays its close wave inside the current (open-sized)
+    // window; the window itself stays put until the wave has finished, so
+    // the converging discs never clip at the shrinking edge.
     menuOpen = false;
+    scheduleCollapseFit(instant);
+  }
+
+  /**
+   * MEGA-240: flips `fitState` to "collapsed" once the close wave is done —
+   * immediately for an instant/animation-off close, otherwise after the full
+   * staggered wave duration (mirroring RadialMenu's own stagger resolution).
+   * The flip drives the shrink through the fit effect. The flip is
+   * UNCONDITIONAL once the menu is closed — including mid-drag: a drag
+   * closes the menu instantly via closeMenuInstant, and only the NATIVE
+   * resize is deferred (applyWindowFit skips while dragging; the post-drop
+   * settle re-fits the already-collapsed target). Gating the flip itself on
+   * `isDragged` left the window at the open-menu size after a drag — the
+   * reviewer's blocking finding.
+   */
+  function scheduleCollapseFit(instant: boolean): void {
+    cancelCloseFit();
+    const apply = () => {
+      closeFitTimer = null;
+      if (menuOpen) return;
+      fitState = "collapsed";
+    };
+    if (
+      instant ||
+      activeMenuConfig.animation === "none" ||
+      activeMenuConfig.items.length === 0
+    ) {
+      apply();
+      return;
+    }
+    const stagger =
+      activeMenuConfig.layout === "arc-anchor"
+        ? {
+            openMs: activeMenuConfig.stagger?.openMs ?? DEFAULT_STAGGER.openMs,
+            closeMs:
+              activeMenuConfig.stagger?.closeMs ?? DEFAULT_STAGGER.closeMs,
+            stepMs: activeMenuConfig.stagger?.stepMs ?? DEFAULT_STAGGER.stepMs,
+          }
+        : undefined;
+    const delay =
+      getTotalAnimationDuration(activeMenuConfig.items.length, "close", stagger) +
+      30; // small tail past the last frame
+    closeFitTimer = setTimeout(apply, delay);
   }
 
   async function handleSelect(id: string) {
@@ -314,15 +667,24 @@
   onMount(() => {
     const unlisteners: Array<() => void> = [];
     // demo-b2: the roam/park boot must observe the POST-fit window (size and
-    // position), so the fit is captured as a promise and awaited below.
+    // position), so the fit is captured as a promise and awaited below. The
+    // menu boots closed → the boot fit is the collapsed (icon-sized) union.
     let fitPromise: Promise<void> = Promise.resolve();
     if (fitContentEnabled) {
-      fitPromise = applyFixedWindowFit();
-      void fitPromise;
+      fitPromise = queueFit("collapsed");
       const win = getCurrentWindow();
-      // Post-drag / monitor-change one-shot re-clamp (Design B: clamped ONCE
-      // at a settle point, never per menu toggle).
-      void win.onMoved(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
+      // Event-driven geometry reconcile: real external moves/resizes (native
+      // drag, roam steps, WM) are correlated against our pending applies in
+      // the handlers (stale echoes of previous operations are ignored) and
+      // the debounced settle re-fits from the corrected state. These events
+      // also fire for our own applies — they confirm the pending operation
+      // and the settle then finds nothing to do.
+      void win
+        .onMoved((evt) => void handleMascotWindowMoved(evt.payload))
+        .then((fn) => unlisteners.push(fn));
+      void win
+        .onResized((evt) => void handleMascotWindowResized(evt.payload))
+        .then((fn) => unlisteners.push(fn));
       void win.onScaleChanged(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
     }
     if (passthroughEnabled) {
@@ -484,6 +846,7 @@
       if (unlisten) unlisten();
       passthrough?.stop();
       cancelSettle();
+      cancelCloseFit();
       roamHandle?.roam.stop();
       void parkHandle?.dispose();
     };
@@ -505,12 +868,8 @@
 
 <div class="mascot-window-root" data-testid="mascot-window">
   <!-- Bottom-centre pin point: the mascot's window-local position is a pure
-       function of the window size (never re-centred on resize). The translate
-       carries only the work-area clamp compensation. -->
-  <div
-    class="fit-shift"
-    style:transform={`translate(${contentShift.x}px, ${contentShift.y}px)`}
-  >
+       function of the window size (never re-centred on resize). -->
+  <div class="fit-shift">
     <div class="mascot-center-anchor">
       <!-- Click mascot toggles menu -->
       <div
@@ -554,20 +913,20 @@
 
     <!-- demo-b2: speech bubble (menu "bubble" toggles), anchored above the
          mascot; badge (menu "badge +1") at the mascot's top-right. Both sit
-         inside .fit-shift so the clamp compensation applies. -->
+         inside .fit-shift (bottom-centre pin). -->
     {#if bubbleVisible}
-      <div class="bubble-anchor">
+      <div class="bubble-anchor" bind:this={bubbleAnchorEl}>
         <Bubble text={BUBBLE_TEXT} ttlMs={4000} onexpire={() => (bubbleVisible = false)} />
       </div>
     {/if}
-    <div class="badge-anchor">
+    <div class="badge-anchor" bind:this={badgeAnchorEl}>
       <Badge listen count={badgeCount} />
     </div>
   </div>
 
   <!-- K7 arc-anchor: RadialMenu translates its container by the arc origin in
        window coordinates, so the wrapper sits at the window origin. It is
-       OUTSIDE .fit-shift because fit.anchor already encodes the shift. -->
+       OUTSIDE .fit-shift; fit.anchor is the mascot's window-local pin. -->
   <div class="radial-anchor" bind:this={menuWrapEl}>
     <RadialMenu
       config={activeMenuConfig}
@@ -597,8 +956,7 @@
     -webkit-user-select: none;
   }
 
-  /* Bottom-centre pin point (see src/lib/windowFit.ts): 0x0 at (50%, 100%);
-     the translate is the clamp compensation only. */
+  /* Bottom-centre pin point (see src/lib/windowFit.ts): 0x0 at (50%, 100%). */
   .fit-shift {
     position: absolute;
     left: 50%;

@@ -163,48 +163,70 @@ test("MascotView wires passthrough, fitContent and arc-anchor", () => {
     "menu hit region returns DOMRects directly"
   );
   assert.ok(!/x:\s*r\.x/.test(regionFn[0]), "no {x,y,width,height} re-mapping in hit region");
-  // K9 fitContent under Design B runs through the pure, unit-tested helper:
-  // the window is fitted ONCE at boot (applyFixedWindowFit); menu open/close
-  // never touches native geometry (enforced by the source-guard test).
+  // K9 fitContent runs through the pure, unit-tested helper:
+  // MEGA-240 amended Design B: the window bounds follow the visible content
+  // per state — collapsed icon-sized (no overlap of neighbouring apps even
+  // when K10 passthrough toggling misbehaves on Windows), open menu-arc
+  // union. The blink the original Design B guarded against is prevented by
+  // the compensating content translate inside applyWindowFit, not by
+  // freezing the window.
   assert.ok(view.includes("demoWindowFit"), "pure window-fit helper drives the fit");
   assert.ok(
-    view.includes("applyFixedWindowFit") && !view.includes("applyWindowFit("),
-    "fit is boot-only (no per-state applyWindowFit left)"
+    view.includes("applyWindowFit(") && !view.includes("applyFixedWindowFit"),
+    "fit is state-driven (collapsed/open), not boot-frozen"
   );
   assert.ok(
-    !/scheduleShrink|SHRINK_DELAY_MS/.test(view),
-    "per-toggle shrink machinery removed (no idle re-fit needed)"
+    view.includes("scheduleCollapseFit") &&
+      view.includes("getTotalAnimationDuration"),
+    "collapse waits for the close wave before shrinking (discs never clip)"
+  );
+  assert.ok(
+    view.includes("queueFit") && view.includes("fitState"),
+    "fits are state-driven and serialized"
   );
   assert.ok(view.includes("mascotMonitor"), "K9 mascot monitor used for work area");
   assert.ok(view.includes("anchorRect"), "arc-anchor rect comes from the fit");
-  assert.ok(view.includes("contentShift"), "clamp compensation applied to content");
   assert.ok(
-    view.includes("reClampWindow") && view.includes("clampFixedWindow"),
-    "post-drag/monitor-change one-shot clamp wired"
+    !view.includes("contentShift"),
+    "clamp-compensating content translate removed (proving round 3: clipped the arc at edges, drifted re-fits on async WMs)"
+  );
+  assert.ok(
+    !view.includes("clampFixedWindow"),
+    "fixed-window clamp helper removed: settle re-fit subsumes it"
   );
   // Pixel-crisp guarantee: no CSS scaling of the sprite container.
   assert.ok(!/\.mascot-clickable[^}]*scale\(/.test(view), "mascot is never CSS-scaled");
 });
 
-test("window-fit helper keeps the mascot screen-fixed (Design B fixed window)", () => {
+test("window-fit helper keeps the mascot screen-fixed when unclamped (MEGA-240 state-sized window)", () => {
   // Mirrors the dedicated windowFit.test.mjs invariants with a compact case:
-  // reviewer repro from c1fff75 (296x296 overlay at 960x480): the one-time
-  // fixed fit must not move the planet and must produce zero shift when unclamped.
+  // reviewer repro from c1fff75 (296x296 overlay at 960x480): an unclamped
+  // fit must not move the planet; a clamped one yields with the window.
   const src = readFileSync(join(root, "src/lib/windowFit.ts"), "utf8");
   assert.ok(src.includes("export function demoWindowFit"), "helper exported");
-  assert.ok(src.includes("export function clampFixedWindow"), "clamp helper exported");
+  assert.ok(
+    !src.includes("clampFixedWindow"),
+    "fixed-window clamp helper removed (state-driven fits subsume it)"
+  );
+  assert.ok(
+    !/shift\??:/.test(src) && !src.includes("fit.shift"),
+    "no content translate input/output in the pure fit (proving round 3)",
+  );
   const fit = demoWindowFit(base);
-  assert.deepEqual(fit.shift, { x: 0, y: 0 }, "no compensation without a clamp");
   assert.equal(fit.window.x + fit.mascotLocal.x, 1060, "mascot screen x invariant");
   assert.equal(fit.window.y + fit.mascotLocal.y, 680, "mascot screen y invariant (feet stay put)");
-  // Same fixed rect again from the fitted window (no drift across boot).
+  // Same rect again from the fitted window (no drift across boot).
   const again = demoWindowFit({ ...base, window: fit.window });
   assert.deepEqual(again.window, fit.window);
-  // A clamped boot fit shifts content by ideal - clamped, never by the
-  // old-position delta; the mascot screen position stays invariant.
+  // A clamped boot fit moves the window; the mascot rides and stays inside
+  // the work area (never clipped).
   const tight = { ...base, workArea: { x: 0, y: 0, width: 1100, height: 800 } };
   const clamped = demoWindowFit(tight);
-  assert.equal(clamped.window.x + clamped.mascotLocal.x, 1060);
+  assert.equal(
+    clamped.window.x + clamped.mascotLocal.x + base.mascot <= 1100,
+    true,
+    "ridden mascot inside the clamped work area",
+  );
 });
 
 const base = {
@@ -233,56 +255,61 @@ function functionBody(src, name) {
   return src.slice(start);
 }
 
-test("Design B: no setSize/setPosition reachable from menu open/close", () => {
+test("MEGA-240: window setters flow through the single state-driven fit", () => {
   const view = readFileSync(join(root, "src/views/MascotView.svelte"), "utf8");
-  // Transitive closure over functions declared in the view, starting from the
-  // menu open/close paths (scheduleShrink is optional: the fix deletes it).
-  const seen = new Set();
-  const queue = ["toggleMenu", "closeMenu", "scheduleShrink"];
-  while (queue.length > 0) {
-    const name = queue.pop();
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const body = functionBody(view, name);
-    if (body === null) continue;
-    assert.ok(
-      !/\b(setSize|setPosition)\s*\(/.test(body),
-      `${name} must not resize/move the window (Design B: content-only transitions)`
-    );
-    for (const m of body.matchAll(/\b([a-zA-Z_$][\w$]*)\s*\(/g)) {
-      const callee = m[1];
-      if (
-        callee !== name &&
-        new RegExp(`(async\\s+)?function\\s+${callee}\\b`).test(view)
-      ) {
-        queue.push(callee);
-      }
-    }
-  }
-  // The window setters exist only in the boot-time fixed fit and the
-  // post-drag/monitor-change one-shot clamp — within the demo-b1 region.
-  // demo-b2 legitimately adds setters (roam zone placement, roam/park
-  // window adapters) in its marked boot block; it is stripped here so the
-  // count still guards the b1 design (menu open/close never moves the
-  // window — enforced above via the transitive closure).
+  // Single choke point: every setSize/setPosition in the demo-b1 region is
+  // inside applyWindowFit — menu open/close reach the setters ONLY through
+  // the queued, compensated fit (queueFit -> applyWindowFit).
   const viewB1 = view.replace(/\/\/ --- demo-b2:[\s\S]*?\/\/ --- demo-b2 boot end ---/g, "");
-  const fitBody = functionBody(view, "applyFixedWindowFit");
-  assert.ok(fitBody, "boot-time applyFixedWindowFit exists");
-  const clampBody = functionBody(view, "reClampWindow") ?? "";
+  const fitBody = functionBody(view, "applyWindowFit");
+  assert.ok(fitBody, "state-driven applyWindowFit exists");
   const nativesIn = (body) => body.match(/\b(setSize|setPosition)\s*\(/g)?.length ?? 0;
   assert.equal(
     nativesIn(viewB1),
-    nativesIn(fitBody) + nativesIn(clampBody),
-    "setSize/setPosition appear only in applyFixedWindowFit / reClampWindow"
+    nativesIn(fitBody),
+    "setSize/setPosition appear only in applyWindowFit"
   );
-  // Round-2 design: the re-clamp is setPosition-ONLY. The mascot stays
-  // pinned at its constant window-local position (contentShift/anchorRect
-  // are boot-constant); a content-shift update here desyncs the arc anchor
-  // from the mascot (F1) and accumulates across drags (F2); updating the
-  // DOM before the native move shows a stray frame (F3).
-  assert.ok(clampBody, "reClampWindow exists");
-  assert.ok(!/contentShift\s*=/.test(clampBody), "reClampWindow must not write contentShift");
-  assert.ok(!/anchorRect\s*=/.test(clampBody), "reClampWindow must not write anchorRect");
-  assert.ok(/\bsetPosition\s*\(/.test(clampBody), "reClampWindow clamps via setPosition");
-  assert.ok(!/\bsetSize\s*\(/.test(clampBody), "reClampWindow never resizes");
+  // Proving round 4 strategy: NO content translate — the window clamps and
+  // the mascot rides (all menu discs stay inside the clamped window); fits
+  // compute from the view's own fitRectPhys state (never from fresh OS
+  // reads, which async WMs serve torn), with event-driven reconcile.
+  assert.ok(
+    !/contentShift\s*=/.test(fitBody) && !/fit\.shift/.test(fitBody),
+    "applyWindowFit applies no content translate"
+  );
+  assert.ok(
+    /mascotScreenLogical/.test(fitBody) && /winSizeLogical/.test(fitBody),
+    "fits compute from the tracked mascot-screen/window-size state"
+  );
+  assert.ok(
+    !/outerPosition\(|innerSize\(/.test(fitBody.replace(
+      /if \(mascotScreenLogical === null[\s\S]*?\n      \}/,
+      ""
+    )),
+    "no OS geometry reads outside the boot guard (tears impossible)"
+  );
+  assert.ok(
+    /handleMascotWindowMoved/.test(view) && /handleMascotWindowResized/.test(view),
+    "external moves reconcile via correlated onMoved/onResized handlers"
+  );
+  // The collapse shrink is wave-delayed: closeMenu defers through
+  // scheduleCollapseFit (fitState flips after the closing wave), so the
+  // converging discs never clip at the shrinking edge.
+  const closeBody = functionBody(view, "closeMenu");
+  assert.ok(
+    closeBody.includes("scheduleCollapseFit"),
+    "close defers the shrink to the wave end"
+  );
+  // Review round 2, blocking finding 1: the flip must NOT be gated on the
+  // drag flag — only the native resize defers (applyWindowFit keeps its
+  // own drag skip; the post-drop settle applies the recorded state).
+  const collapseBody = functionBody(view, "scheduleCollapseFit");
+  assert.ok(
+    !collapseBody.includes("isDragged"),
+    "scheduleCollapseFit records the collapsed target even mid-drag"
+  );
+  assert.ok(
+    /\bisDragged\)/.test(fitBody),
+    "applyWindowFit still defers the native resize while dragging"
+  );
 });

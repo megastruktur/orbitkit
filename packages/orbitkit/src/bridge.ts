@@ -380,7 +380,15 @@ export async function onScaleChange(
   }
   try {
     return await getCurrentWindow().onScaleChanged((event) => {
-      cb(event.payload);
+      const { scaleFactor, size } = event.payload;
+      // @tauri-apps/api ≥2.13 revives `size` into a PhysicalSize instance
+      // (adds a `type` discriminator). The documented ScaleChangePayload
+      // stays a plain rect, so normalize here — consumers must not depend
+      // on the api package's internal dpi classes.
+      cb({
+        scaleFactor,
+        size: { width: size.width, height: size.height },
+      });
     });
   } catch (err) {
     throw normalizeError(err);

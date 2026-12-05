@@ -7,5 +7,9 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     include: ["src/**/*.test.ts"],
+    // jsdom has no WAAPI; svelte ≥5.60 runs `transition:` directives through
+    // element.animate — stub it before components load (see test-fixtures/
+    // vitest-setup.ts).
+    setupFiles: ["src/test-fixtures/vitest-setup.ts"],
   },
 });

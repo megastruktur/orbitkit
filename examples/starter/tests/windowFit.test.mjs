@@ -147,6 +147,69 @@ test("asymmetric badge fit is idempotent at its own rect", () => {
   assert.deepEqual(again.shift, fit.shift, "shift stable across re-fit");
 });
 
+test("clamped fits are shift-aware: duplicate open and collapse are position-stable", () => {
+  // Review round 2, blocking finding 2: at the right edge a clamped open
+  // compensates with shift.x=70; a follow-up fit that ignored the applied
+  // shift would misread the rendered position and drift the mascot by that
+  // shift. Feed the first fit's shift back in — both results must be
+  // stationary, and the collapse must land the icon where it started.
+  const workArea = { x: 0, y: 0, width: 1920, height: 1080 };
+  const start = { x: 1808, y: 976, width: 112, height: 104 };
+  const open1 = demoWindowFit({
+    window: start,
+    workArea,
+    mascot: 96,
+    headGap: 12,
+    radius: 150,
+    itemSize: 44,
+    menuPad: 8,
+    state: "open",
+  });
+  assert.ok(open1.shift.x > 0, "edge open is clamped (non-zero shift)");
+  // mascotLocal already includes the shift (it IS the rendered pin).
+  const mascotScreen = (win, local) => ({ x: win.x + local.x, y: win.y + local.y });
+  const screen1 = mascotScreen(open1.window, open1.mascotLocal);
+  assert.deepEqual(screen1, { x: 1816, y: 984 }, "open keeps the mascot static");
+
+  const open2 = demoWindowFit({
+    window: open1.window,
+    workArea,
+    mascot: 96,
+    headGap: 12,
+    radius: 150,
+    itemSize: 44,
+    menuPad: 8,
+    state: "open",
+    shift: open1.shift,
+  });
+  assert.deepEqual(open2.window, open1.window, "duplicate open: same window");
+  assert.deepEqual(open2.shift, open1.shift, "duplicate open: same shift");
+  assert.deepEqual(
+    mascotScreen(open2.window, open2.mascotLocal),
+    screen1,
+    "duplicate open does not drift the mascot",
+  );
+
+  const collapse = demoWindowFit({
+    window: open1.window,
+    workArea,
+    mascot: 96,
+    headGap: 12,
+    radius: 150,
+    itemSize: 44,
+    menuPad: 8,
+    state: "collapsed",
+    shift: open1.shift,
+  });
+  assert.deepEqual(collapse.window, start, "collapse lands back at the corner");
+  assert.deepEqual(collapse.shift, { x: 0, y: 0 }, "no residual shift");
+  assert.deepEqual(
+    mascotScreen(collapse.window, collapse.mascotLocal),
+    { x: 1816, y: 984 },
+    "collapse returns the mascot to the exact starting spot",
+  );
+});
+
 test("collapsed fit is idempotent at its own rect (no drift)", () => {
   const fit = demoWindowFit({ ...BASE, state: "collapsed" });
   const again = demoWindowFit({ ...BASE, window: fit.window, state: "collapsed" });

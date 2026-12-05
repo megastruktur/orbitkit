@@ -96,6 +96,11 @@ function makeHarness(rect, frames, overrides = {}) {
    *  immediately after mutating the rect — modelling a WM whose event
    *  arrives BEFORE the IPC promise resolves (early ACK). */
   const ackOnNative = { move: false, resize: false };
+  /** Proving round 4 defect 1 / review round 8: when enabled, an external
+   *  move to (400,400) is delivered (OS rect + handler) while setPosition's
+   *  promise is still in flight — after the ACKs, before the fit's
+   *  post-await writes. */
+  const externalOnSetPosition = { on: false };
   const snapshot = (phase) => {
     const local = {
       x: (rect.width - 96) / 2,
@@ -136,7 +141,18 @@ function makeHarness(rect, frames, overrides = {}) {
       rect.x = p.x;
       rect.y = p.y;
       snapshot("setPosition: after");
-      if (ackOnNative.move) void api.moved({ x: rect.x, y: rect.y });
+      const ack = ackOnNative.move ? api.moved({ x: rect.x, y: rect.y }) : null;
+      let ext = null;
+      if (externalOnSetPosition.on) {
+        // External move: the OS applies it (harness rect) and the handler
+        // accepts it — both processed BEFORE this promise resolves (the
+        // reviewer's round-8 interleave). The move keeps the current size.
+        rect.x = 400;
+        rect.y = 400;
+        ext = api.moved({ x: 400, y: 400 });
+      }
+      const pendingOps = [ack, ext].filter(Boolean);
+      if (pendingOps.length > 0) await Promise.all(pendingOps);
     },
   };
   class Size {
@@ -169,6 +185,7 @@ let anchorRect = null, physSize = { width: 0, height: 0 };
 let mascotScreenLogical = null, winSizeLogical = null;
 let pendingPos = null, pendingSize = null, pendingAt = 0;
 let prevPos = null, prevSize = null, deferredMove = null;
+let geomVersion = 0;
 const PENDING_RECONCILE_MS = 150, PX_EPSILON = 0.75;
 let bubbleAnchorEl, badgeAnchorEl;
 let fitChain = Promise.resolve(), settleTimer = null, closeFitTimer = null;
@@ -214,7 +231,7 @@ return {
     setTimeout,
     clearTimeout,
   );
-  return { api, rect, frames, reads, ackOnNative };
+  return { api, rect, frames, reads, ackOnNative, externalOnSetPosition };
 }
 
 test("animated close defers the collapse flip to the end of the wave", async () => {
@@ -587,6 +604,69 @@ test("missing ACK: a late external move is not lost and reconciles", async () =>
     { ...h.rect },
     { x: 400, y: 400, width: 360, height: 288 },
     "open fits from the moved spot (no drift to the stale position)",
+  );
+});
+
+test("external move accepted during an in-flight fit is not clobbered (round-8 race)", async () => {
+  // Round-8 probe: own ACKs delivered during the natives, then an external
+  // move (400,400) accepted while setPosition's promise is still in flight,
+  // then the fit's post-await writes land — they must NOT overwrite the
+  // accepted external position. The deferred/reconcile path keeps the
+  // external spot and the next open fits from it.
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+  h.ackOnNative.move = true;
+  h.ackOnNative.resize = true;
+  h.externalOnSetPosition.on = true;
+
+  // Open fit: natives move the window to (920,512,360x288); during
+  // setPosition the open's ACK confirms the move and the external move to
+  // (400,400) arrives — it defers into `deferredMove`, then rides when the
+  // resize ACK confirms the sibling operation.
+  await h.api.applyWindowFit("open");
+  await sleep(20);
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 400, y: 400, width: 360, height: 288 },
+    "the external move holds the real window",
+  );
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 532, y: 592 },
+    "tracked mascot at the external spot (pin of the open window)",
+  );
+  assert.equal(h.api.geom().pendingPos, null, "open move ACKed");
+  assert.equal(h.api.geom().pendingSize, null, "open resize ACKed");
+
+  // Settle reconcile: the fit recomputes from the external spot — no-op.
+  // Settle reconcile: the view is in the collapsed state, so the reconcile
+  // re-fit collapses the window AT THE MOVED SPOT (mascot stays there).
+  h.api.scheduleReClamp();
+  await sleep(SETTLE_DELAY + 200);
+  await h.api.done();
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 400, y: 400, width: 112, height: 104 },
+    "reconcile collapses at the moved spot (mascot not dragged back)",
+  );
+  assert.deepEqual(
+    h.api.geom().mascotScreen,
+    { x: 408, y: 408 },
+    "tracked mascot at the moved spot",
+  );
+
+  // The next open fits from the moved spot (no drift to the stale one).
+  h.api.setFitState("open");
+  await h.api.applyWindowFit("open");
+  assert.deepEqual(
+    { ...h.rect },
+    { x: 400, y: 400, width: 360, height: 288 },
+    "open fits from the moved spot",
   );
 });
 

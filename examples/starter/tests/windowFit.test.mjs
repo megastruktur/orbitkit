@@ -1,24 +1,29 @@
-// Unit tests for the b1-fix-flash Design-B window-fit math (src/lib/windowFit.ts).
+// Unit tests for the MEGA-240 state-sized window-fit math (src/lib/windowFit.ts).
 // Run: node --test --experimental-strip-types tests/*.test.mjs
 //
-// Design B (owner's B1 macOS smoke FAIL fix): the mascot window is sized ONCE
-// to fit the OPEN menu content union and never resized/repositioned on menu
-// open/close — transitions are content-only. The pre-fix model (342df70)
-// computed a different window rect per state ("idle" 144x96 vs "open"
-// 252x234) and applied setSize+setPosition on every toggle; between the two
-// native calls macOS composited one frame of NEW size at the OLD origin, so
-// the bottom-centre-pinned mascot blinked at a wrong screen spot.
-//
-// Mutation-sensitive vs 342df70: the identity test below fails on the
-// per-state model (idle/open rects differ), and `clampFixedWindow` did not
-// exist at all.
+// Model history:
+// - 342df70 (pre-Design-B): per-state rects applied via setSize+setPosition
+//   on every toggle; between the two native calls macOS composited one frame
+//   of NEW size at the OLD origin, so the bottom-centre-pinned mascot blinked
+//   at a wrong screen spot.
+// - Design B (b1-fix-flash): ONE fixed open-menu-sized window, never resized —
+//   removed the blink by construction but kept large bounds around the
+//   collapsed icon; on Windows the K10 passthrough toggle is the only thing
+//   making the empty margin click-through, and it is unreliable there
+//   (WebView2 has no per-pixel alpha hit-test — tauri#2090, wails#6088 — and
+//   toggling WS_EX_LAYERED glitches composition — tauri#15947).
+// - MEGA-240 (this file): the window bounds follow the VISIBLE content per
+//   state — collapsed = icon-sized (+ visible bubble/badge), open = menu-arc
+//   union. The blink stays fixed by the compensating content translate
+//   applied between setSize and setPosition in MascotView (every intermediate
+//   frame keeps the content at its current screen position), so per-state
+//   rects no longer cost a visual artifact.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as windowFit from "../src/lib/windowFit.ts";
 
 const demoWindowFit = windowFit.demoWindowFit;
-const clampFixedWindow = windowFit.clampFixedWindow;
 
 const BASE = {
   // Reviewer repro from c1fff75: default 296x296 overlay at (960,480).
@@ -39,22 +44,81 @@ function mascotScreen(result) {
   };
 }
 
-test("Design B: idle and open states share ONE fixed window rect", () => {
-  // The legacy two-arg call is kept on purpose: the red run at 342df70 must
-  // show idle.window (144x96) != open.window (252x234).
-  const idle = demoWindowFit(BASE, "idle");
-  const open = demoWindowFit(BASE, "open");
-  assert.deepEqual(idle.window, open.window,
-    "window rect must be identical in idle and open states (no setSize/setPosition per toggle)");
-  assert.deepEqual(idle.anchor, open.anchor,
-    "mascot window bounds (arc anchor) must be identical in both states");
-  assert.deepEqual(idle.shift, open.shift,
-    "clamp compensation must not change across open/close");
-  assert.deepEqual(mascotScreen(idle), mascotScreen(open),
-    "mascot screen position identical in both states");
+test("MEGA-240: collapsed window is strictly smaller than open; mascot screen-fixed in both", () => {
+  const collapsed = demoWindowFit({ ...BASE, state: "collapsed" });
+  const open = demoWindowFit({ ...BASE, state: "open" });
+  assert.ok(collapsed.window.width < open.window.width,
+    "collapsed bounds strictly narrower than the open-menu union");
+  assert.ok(collapsed.window.height < open.window.height,
+    "collapsed bounds strictly shorter than the open-menu union");
+  assert.deepEqual(mascotScreen(collapsed), mascotScreen(open),
+    "mascot screen position identical across the state swap");
+  assert.deepEqual(mascotScreen(collapsed), { x: 1060, y: 680 },
+    "feet stay exactly at the pre-fit position in both states");
 });
 
-test("fixed fit keeps mascot screen-fixed with zero shift (no clamp)", () => {
+test("default state is the open-menu union (back-compat)", () => {
+  assert.deepEqual(demoWindowFit(BASE), demoWindowFit({ ...BASE, state: "open" }));
+});
+
+test("collapsed fit is the mascot box plus side/top pad, bottom flush", () => {
+  const r = demoWindowFit({ ...BASE, state: "collapsed" });
+  // union 96x96 + 8px pad above and on the sides → 112x104.
+  assert.deepEqual(r.window, { x: 1052, y: 672, width: 112, height: 104 });
+  assert.deepEqual(r.shift, { x: 0, y: 0 });
+  assert.equal(r.mascotLocal.x + BASE.mascot, r.window.width - r.mascotLocal.x,
+    "mascot centred horizontally");
+  assert.equal(r.mascotLocal.y + BASE.mascot, r.window.height,
+    "mascot bottom exactly at the window bottom edge (bottom flush)");
+  assert.deepEqual(r.anchor, { x: 8, y: 8, width: 96, height: 96 });
+  assert.deepEqual(mascotScreen(r), { x: 1060, y: 680 });
+});
+
+test("collapsed fit unions visible transient content (bubble) and keeps it inside", () => {
+  // Bubble rendered in the current window: bottom 8px above the mascot top,
+  // centred on the pin (x = 148 − 95).
+  const bubble = { x: 53, y: 156, width: 190, height: 36 };
+  const r = demoWindowFit({ ...BASE, state: "collapsed", extraRects: [bubble] });
+  assert.deepEqual(r.window, { x: 1005, y: 628, width: 206, height: 148 });
+  assert.deepEqual(mascotScreen(r), { x: 1060, y: 680 },
+    "mascot screen position still preserved with transient content");
+  // The bubble's NEW window position = old + (newMascotLocal − oldMascotLocal),
+  // window-local; the fitted window must fully contain it there.
+  const oldLocal = { x: 100, y: 200 }; // (296−96)/2, 296−96
+  const moved = {
+    x: bubble.x + (r.mascotLocal.x - oldLocal.x),
+    y: bubble.y + (r.mascotLocal.y - oldLocal.y),
+  };
+  assert.ok(moved.x >= 0 && moved.y >= 0 &&
+    moved.x + bubble.width <= r.window.width &&
+    moved.y + bubble.height <= r.window.height,
+    "bubble fully inside the fitted collapsed window (never clipped)");
+});
+
+test("collapsed fit is idempotent at its own rect (no drift)", () => {
+  const fit = demoWindowFit({ ...BASE, state: "collapsed" });
+  const again = demoWindowFit({ ...BASE, window: fit.window, state: "collapsed" });
+  assert.deepEqual(again.window, fit.window);
+  assert.deepEqual(again.shift, fit.shift);
+  assert.deepEqual(again.anchor, fit.anchor);
+});
+
+test("collapsed fit near the work-area bottom yields without clipping", () => {
+  // Feet 8px past the work area: the y-clamp pushes the window up and the
+  // y-cap lets the mascot ride with it (never past the window bottom).
+  const r = demoWindowFit({
+    ...BASE,
+    window: { x: 960, y: 480, width: 296, height: 320 },
+    workArea: { x: 0, y: 0, width: 1280, height: 700 },
+    state: "collapsed",
+  });
+  assert.equal(r.window.y + r.window.height, 700, "window bottom clamped to the work area");
+  assert.equal(r.mascotLocal.y + BASE.mascot, r.window.height,
+    "bottom-pinned mascot never clipped");
+  assert.deepEqual(r.anchor.y, r.mascotLocal.y);
+});
+
+test("open fit keeps mascot screen-fixed with zero shift (no clamp)", () => {
   const r = demoWindowFit(BASE);
   // Open-union rect: reach = 96 + 44/2 = 118; width = 2*(48+118) + 2*8 = 252;
   // height = (12+118) + 8 (top) + 96 (mascot) = 234.
@@ -66,13 +130,13 @@ test("fixed fit keeps mascot screen-fixed with zero shift (no clamp)", () => {
   assert.deepEqual(r.anchor, { x: 78, y: 138, width: 96, height: 96 });
 });
 
-test("fixed window satisfies the bottom-centre pin", () => {
+test("open window satisfies the bottom-centre pin", () => {
   const r = demoWindowFit(BASE);
   assert.equal((r.window.width - BASE.mascot) / 2, r.mascotLocal.x);
   assert.equal(r.window.height - BASE.mascot, r.mascotLocal.y);
 });
 
-test("arc (with menuPad margin) fits inside the fixed window", () => {
+test("arc (with menuPad margin) fits inside the open window", () => {
   const r = demoWindowFit(BASE);
   const cx = r.mascotLocal.x + BASE.mascot / 2;
   const cy = r.mascotLocal.y - BASE.headGap; // arc centre, headGap above mascot top
@@ -83,7 +147,7 @@ test("arc (with menuPad margin) fits inside the fixed window", () => {
 });
 
 test("work-area clamp shifts content 1:1 so mascot still stays put", () => {
-  // Area too narrow for the fixed window's ideal x: 982 + 252 = 1234 > 1100.
+  // Area too narrow for the open window's ideal x: 982 + 252 = 1234 > 1100.
   const tight = { x: 0, y: 0, width: 1100, height: 800 };
   const r = demoWindowFit({ ...BASE, workArea: tight });
   assert.equal(r.window.x + r.window.width, 1100, "right edge clamped");
@@ -94,66 +158,12 @@ test("work-area clamp shifts content 1:1 so mascot still stays put", () => {
     "shift is exactly ideal - clamped");
 });
 
-test("re-fit at the fixed rect is idempotent (no drift)", () => {
+test("re-fit at the fitted rect is idempotent (no drift)", () => {
   const fit = demoWindowFit(BASE);
   const again = demoWindowFit({ ...BASE, window: fit.window });
   assert.deepEqual(again.window, fit.window);
   assert.deepEqual(again.shift, fit.shift);
   assert.deepEqual(again.anchor, fit.anchor);
-});
-
-test("clampFixedWindow is identity when the window is inside the work area", () => {
-  const fit = demoWindowFit(BASE);
-  assert.deepEqual(clampFixedWindow(fit.window, BASE.workArea), fit.window);
-});
-
-test("clamp moves the WINDOW only: size — and with it the pinned mascot and the arc anchor — is untouched", () => {
-  // F1 guard: the clamp result is a bare rect. contentShift/anchorRect are
-  // boot-constant; nothing in the clamp output can desync the arc anchor
-  // (= mascot local + boot shift) from the rendered mascot.
-  const fit = demoWindowFit(BASE);
-  const dragged = { x: 1200, y: fit.window.y, width: fit.window.width, height: fit.window.height };
-  const res = clampFixedWindow(dragged, BASE.workArea);
-  assert.deepEqual(res, {
-    x: BASE.workArea.width - fit.window.width,
-    y: dragged.y,
-    width: fit.window.width,
-    height: fit.window.height,
-  });
-  assert.deepEqual(Object.keys(res).sort(), ["height", "width", "x", "y"],
-    "clamp returns only a rect: no shift/anchor updates to drift");
-});
-
-test("clamp is stateless: below-area, back-to-centre, left-edge sequence never moves the mascot locally", () => {
-  // F2 guard: no accumulating shift. The mascot's window-local position is
-  // a pure function of the (unchanged) window size, so it is the same
-  // before and after any clamp sequence — even after returning to centre.
-  const fit = demoWindowFit(BASE);
-  const pinOf = (r) => ({ x: (r.width - BASE.mascot) / 2, y: r.height - BASE.mascot });
-  const pinBefore = pinOf(fit.window);
-  assert.deepEqual(pinBefore, fit.mascotLocal); // sanity: bottom-centre pin
-
-  // 1) dragged so the feet hang below the work area
-  let r = clampFixedWindow({ x: 600, y: 790, width: fit.window.width, height: fit.window.height }, BASE.workArea);
-  assert.equal(r.y, BASE.workArea.height - fit.window.height, "re-entered from the bottom");
-  // 2) dragged back to the middle of the screen
-  r = clampFixedWindow({ x: 600, y: 300, width: fit.window.width, height: fit.window.height }, BASE.workArea);
-  assert.deepEqual(r, { x: 600, y: 300, width: fit.window.width, height: fit.window.height },
-    "identity when back inside (no residual offset)");
-  // 3) pushed against the left edge
-  r = clampFixedWindow({ x: -60, y: 300, width: fit.window.width, height: fit.window.height }, BASE.workArea);
-  assert.equal(r.x, BASE.workArea.x, "re-entered from the left");
-  // The mascot never moved INSIDE the window anywhere in the sequence.
-  assert.deepEqual(pinOf(r), pinBefore);
-  // And the boot arc anchor IS the mascot's (constant) window-local position:
-  // both are post-shift values from the one-time fit, so the clamp — which
-  // changes neither the size nor the boot shift — keeps them equal.
-  assert.deepEqual(fit.anchor, {
-    x: fit.mascotLocal.x,
-    y: fit.mascotLocal.y,
-    width: BASE.mascot,
-    height: BASE.mascot,
-  });
 });
 
 // --- okc-starter-defaults: the bottom-pinned mascot is never clipped -------
@@ -193,7 +203,7 @@ test("CI boot case: upward clamp never clips the bottom-pinned mascot", () => {
     "mascot yields 24px to the taskbar (screen y 648 → 624), like any OS window");
   // Arc anchor stays glued to the (capped) mascot position.
   assert.equal(r.anchor.y, r.mascotLocal.y);
-  // Re-fit at the fixed rect stays idempotent under the cap (no drift).
+  // Re-fit at the fitted rect stays idempotent under the cap (no drift).
   assert.deepEqual(demoWindowFit({ ...ci, window: r.window }), r);
 });
 

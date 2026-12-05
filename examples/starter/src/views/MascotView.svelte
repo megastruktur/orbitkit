@@ -10,6 +10,8 @@
     createPark,
     createRoam,
     emitMenuAction,
+    DEFAULT_STAGGER,
+    getTotalAnimationDuration,
     mascotMonitor,
     onBadge,
     onMascotState,
@@ -24,6 +26,7 @@
     type PassthroughController,
     type ParkHandle,
     type RectEdges,
+    type Rect,
     type RoamHandle,
   } from "@orbitkit/ui";
   import {
@@ -32,7 +35,7 @@
     LogicalSize,
     PhysicalPosition,
   } from "@tauri-apps/api/window";
-  import { demoWindowFit, clampFixedWindow } from "../lib/windowFit";
+  import { demoWindowFit } from "../lib/windowFit";
   import {
     gatedMascotState,
     nextBadgeCount,
@@ -88,8 +91,15 @@
   let parkHandle: ParkHandle | null = null;
   /** K9 monitor payload cache: roam zone + park corner read it synchronously. */
   let monitorCache: Awaited<ReturnType<typeof mascotMonitor>> | null = null;
-  /** Mascot window size in physical px, cached once (fixed Design-B window). */
-  let physSize = { width: 0, height: 0 };
+  /** Mascot window size in physical px, refreshed after every fit (roam
+   *  zone + park corner clamp against the CURRENT window, which now changes
+   *  size between menu states). */
+  let physSize = $state({ width: 0, height: 0 });
+  /** Content state the window bounds currently follow: "open" keeps the
+   *  menu-arc union sized window, "collapsed" the icon-sized one. Deliberately
+   *  NOT flipped synchronously with `menuOpen`: on close it stays "open" until
+   *  the closing wave has finished so the flying discs never clip. */
+  let fitState: "open" | "collapsed" = $state("collapsed");
   /** K7 arc-anchor: mascot bounds in window coordinates (post-fit). */
   let anchorRect = $state<AnchorRect | null>(null);
   /** Work-area-clamp compensation translate (logical px); zero unless the
@@ -98,6 +108,14 @@
 
   let menuWrapEl: HTMLElement | undefined = $state();
   let mascotEl: HTMLElement | undefined = $state();
+  let bubbleAnchorEl: HTMLElement | undefined = $state();
+  let badgeAnchorEl: HTMLElement | undefined = $state();
+
+  /** Serialized fit queue: fits read the live window rect + DOM, so two
+   *  concurrent fits would compute against stale geometry. */
+  let fitChain: Promise<void> = Promise.resolve();
+  /** Pending post-close-wave collapse fit (see closeMenu). */
+  let closeFitTimer: ReturnType<typeof setTimeout> | null = null;
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -108,14 +126,27 @@
     }
   }
 
+  function cancelCloseFit(): void {
+    if (closeFitTimer) {
+      clearTimeout(closeFitTimer);
+      closeFitTimer = null;
+    }
+  }
+
   /**
-   * K9 fitContent under Design B (see src/lib/windowFit.ts): applied ONCE at
-   * boot. Sizes and positions the window to the fixed open-menu content rect
-   * (mascot screen position preserved), records the work-area clamp
-   * compensation and the — from then on constant — arc anchor. Menu
-   * open/close never calls this: transitions are content-only.
+   * MEGA-240: sizes and positions the window to the CURRENT content state
+   * ("open" menu-arc union / "collapsed" mascot + visible bubble/badge),
+   * keeping the mascot's screen position identical (work-area clamp aside —
+   * compensated by `shift`). The two native calls (`setSize` + `setPosition`)
+   * are separated by a compensating content translate so every intermediate
+   * frame renders the content at its current screen position — the swap
+   * cannot blink the pinned mascot (the reason the original Design B froze
+   * the window). Idempotent: a fit that would not change the window makes no
+   * native calls.
    */
-  async function applyFixedWindowFit(): Promise<void> {
+  async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (gesture.isDragged) return; // the post-drop settle re-fits
     const win = getCurrentWindow();
     try {
       const [pos, inner, scale, monitor] = await Promise.all([
@@ -125,13 +156,14 @@
         mascotMonitor(),
       ]);
       const wa = monitor.workArea;
+      const cur = {
+        x: pos.x / scale,
+        y: pos.y / scale,
+        width: inner.width / scale,
+        height: inner.height / scale,
+      };
       const fit = demoWindowFit({
-        window: {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: inner.width / scale,
-          height: inner.height / scale,
-        },
+        window: cur,
         workArea: {
           x: wa.x / monitor.scaleFactor,
           y: wa.y / monitor.scaleFactor,
@@ -143,59 +175,82 @@
         radius: menuRadius,
         itemSize: menuItemSize,
         menuPad: MENU_PAD,
+        state,
+        extraRects: contentRects(),
       });
-      await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-      await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
-      contentShift = fit.shift;
-      // AnchorRect in the fixed window coords (post-shift); constant across
-      // open/close because the window never changes again.
+      const unchanged =
+        fit.window.x === cur.x &&
+        fit.window.y === cur.y &&
+        fit.window.width === cur.width &&
+        fit.window.height === cur.height &&
+        fit.shift.x === contentShift.x &&
+        fit.shift.y === contentShift.y;
+      // AnchorRect in the fitted window coords (post-shift); the RadialMenu
+      // reads it reactively when it mounts.
       anchorRect = fit.anchor;
+      if (!unchanged) {
+        // Cancel the pin delta the resize alone would introduce: after
+        // `setSize` (origin unchanged) the bottom-centre pin sits at
+        // cur + (Δw/2, Δh); shifting the content by the negation keeps it at
+        // its current screen spot until `setPosition` lands the final rect.
+        contentShift = {
+          x: contentShift.x + (cur.width - fit.window.width) / 2,
+          y: contentShift.y + (cur.height - fit.window.height),
+        };
+        await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+        await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        contentShift = fit.shift;
+      }
+      const outer = await win.outerSize();
+      physSize = { width: outer.width, height: outer.height };
     } catch (err: unknown) {
-      console.error("[MascotView] fixed window fit failed:", err);
+      console.error("[MascotView] window fit failed:", err);
     }
   }
 
-  /**
-   * One-shot work-area re-clamp after a native drag or a monitor/scale
-   * change (never on menu open/close, and skipped while the menu is open):
-   * moves the WINDOW (setPosition only) so the fixed rect is fully inside
-   * the work area. The mascot is pinned at its constant window-local
-   * position and moves with the window — the accepted behaviour near edges.
-   * contentShift/anchorRect are boot-constant and are deliberately NOT
-   * touched here (a shift update desyncs the arc anchor from the mascot and
-   * accumulates across drags).
-   */
-  async function reClampWindow(): Promise<void> {
-    if (menuOpen) return;
-    const win = getCurrentWindow();
-    try {
-      const [pos, inner, scale, monitor] = await Promise.all([
-        win.outerPosition(),
-        win.innerSize(),
-        win.scaleFactor(),
-        mascotMonitor(),
-      ]);
-      const wa = monitor.workArea;
-      const clamped = clampFixedWindow(
-        {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: inner.width / scale,
-          height: inner.height / scale,
-        },
-        {
-          x: wa.x / monitor.scaleFactor,
-          y: wa.y / monitor.scaleFactor,
-          width: wa.width / monitor.scaleFactor,
-          height: wa.height / monitor.scaleFactor,
-        }
-      );
-      if (clamped.x === pos.x / scale && clamped.y === pos.y / scale) return;
-      await win.setPosition(new LogicalPosition(clamped.x, clamped.y));
-    } catch (err: unknown) {
-      console.error("[MascotView] window re-clamp failed:", err);
-    }
+  /** Queues a fit; fits run strictly sequentially against live geometry. */
+  function queueFit(state: "open" | "collapsed"): Promise<void> {
+    fitChain = fitChain.then(() => applyWindowFit(state));
+    return fitChain;
   }
+
+  /**
+   * Visible transient content rects (speech bubble, badge) in current-window
+   * logical coords, stripped of the applied content shift so the fit math
+   * sees the unshifted layout the pin describes. Empty when nothing
+   * transient is rendered (hidden anchors collapse to 0×0).
+   */
+  function contentRects(): Rect[] {
+    const rects: Rect[] = [];
+    for (const el of [bubbleAnchorEl, badgeAnchorEl]) {
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      rects.push({
+        x: r.x - contentShift.x,
+        y: r.y - contentShift.y,
+        width: r.width,
+        height: r.height,
+      });
+    }
+    return rects;
+  }
+
+  // MEGA-240: the window bounds follow the visible content — re-fit whenever
+  // the target state or a visible transient (bubble/badge mount/unmount)
+  // changes. Menu-open grows via toggleMenu (which awaits the fit before the
+  // wave mounts); menu-close shrinks via scheduleCollapseFit flipping
+  // `fitState` after the wave. Fits are queued and idempotent, so duplicate
+  // triggers are no-ops.
+  $effect(() => {
+    if (!fitContentEnabled) return;
+    void fitState;
+    void bubbleVisible;
+    void badgeCount;
+    void bubbleAnchorEl;
+    void badgeAnchorEl;
+    void queueFit(fitState);
+  });
 
   /** Debounced settle: resets on every window move/scale event, so during a
    *  native drag (continuous moves) it only fires after the LAST move — the
@@ -206,17 +261,24 @@
     settleTimer = setTimeout(() => {
       settleTimer = null;
       if (gesture.isDragged) return;
-      void reClampWindow();
+      if (menuOpen) return;
+      // The settle re-fit subsumes the old window-only re-clamp: it re-fits
+      // the CURRENT state from the dropped window rect (work-area clamp
+      // included) and applies any fit a drag-close deferred.
+      void queueFit(fitState);
     }, SETTLE_DELAY_MS);
   }
 
   async function toggleMenu() {
-    // Design B: content-only transition. The fixed window already fits the
-    // open menu; no setSize/setPosition on either path (no compositor
-    // size/origin race, no mascot blink).
     if (!menuOpen) {
       // demo-b2: the park item label follows the parked state.
       activeMenuConfig = withParkLabel(parked);
+      cancelCloseFit(); // a pending post-close shrink must not fire mid-open
+      // MEGA-240: grow the window to the open-menu union BEFORE the spawn
+      // wave mounts, so the wave plays inside its final bounds. The
+      // compensated swap keeps the pinned mascot visually fixed.
+      if (fitContentEnabled) await queueFit("open");
+      fitState = "open";
       menuOpen = true;
     } else {
       closeMenu(false);
@@ -250,9 +312,48 @@
     if (instant) {
       activeMenuConfig = { ...config.menu, animation: "none" };
     }
-    // The RadialMenu plays its close wave inside the fixed transparent
-    // window; the window itself never moves or resizes.
+    // The RadialMenu plays its close wave inside the current (open-sized)
+    // window; the window itself stays put until the wave has finished, so
+    // the converging discs never clip at the shrinking edge.
     menuOpen = false;
+    scheduleCollapseFit(instant);
+  }
+
+  /**
+   * MEGA-240: flips `fitState` to "collapsed" once the close wave is done —
+   * immediately for an instant/animation-off close, otherwise after the full
+   * staggered wave duration (mirroring RadialMenu's own stagger resolution).
+   * The flip drives the shrink through the fit effect. Skipped mid-drag: the
+   * post-drop settle re-fits.
+   */
+  function scheduleCollapseFit(instant: boolean): void {
+    cancelCloseFit();
+    const apply = () => {
+      closeFitTimer = null;
+      if (menuOpen || gesture.isDragged) return;
+      fitState = "collapsed";
+    };
+    if (
+      instant ||
+      activeMenuConfig.animation === "none" ||
+      activeMenuConfig.items.length === 0
+    ) {
+      apply();
+      return;
+    }
+    const stagger =
+      activeMenuConfig.layout === "arc-anchor"
+        ? {
+            openMs: activeMenuConfig.stagger?.openMs ?? DEFAULT_STAGGER.openMs,
+            closeMs:
+              activeMenuConfig.stagger?.closeMs ?? DEFAULT_STAGGER.closeMs,
+            stepMs: activeMenuConfig.stagger?.stepMs ?? DEFAULT_STAGGER.stepMs,
+          }
+        : undefined;
+    const delay =
+      getTotalAnimationDuration(activeMenuConfig.items.length, "close", stagger) +
+      30; // small tail past the last frame
+    closeFitTimer = setTimeout(apply, delay);
   }
 
   async function handleSelect(id: string) {
@@ -314,14 +415,14 @@
   onMount(() => {
     const unlisteners: Array<() => void> = [];
     // demo-b2: the roam/park boot must observe the POST-fit window (size and
-    // position), so the fit is captured as a promise and awaited below.
+    // position), so the fit is captured as a promise and awaited below. The
+    // menu boots closed → the boot fit is the collapsed (icon-sized) union.
     let fitPromise: Promise<void> = Promise.resolve();
     if (fitContentEnabled) {
-      fitPromise = applyFixedWindowFit();
-      void fitPromise;
+      fitPromise = queueFit("collapsed");
       const win = getCurrentWindow();
-      // Post-drag / monitor-change one-shot re-clamp (Design B: clamped ONCE
-      // at a settle point, never per menu toggle).
+      // Post-drag / monitor-change one-shot settle re-fit (clamped once at a
+      // settle point, never continuously while moves stream in).
       void win.onMoved(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
       void win.onScaleChanged(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
     }
@@ -484,6 +585,7 @@
       if (unlisten) unlisten();
       passthrough?.stop();
       cancelSettle();
+      cancelCloseFit();
       roamHandle?.roam.stop();
       void parkHandle?.dispose();
     };
@@ -556,11 +658,11 @@
          mascot; badge (menu "badge +1") at the mascot's top-right. Both sit
          inside .fit-shift so the clamp compensation applies. -->
     {#if bubbleVisible}
-      <div class="bubble-anchor">
+      <div class="bubble-anchor" bind:this={bubbleAnchorEl}>
         <Bubble text={BUBBLE_TEXT} ttlMs={4000} onexpire={() => (bubbleVisible = false)} />
       </div>
     {/if}
-    <div class="badge-anchor">
+    <div class="badge-anchor" bind:this={badgeAnchorEl}>
       <Badge listen count={badgeCount} />
     </div>
   </div>

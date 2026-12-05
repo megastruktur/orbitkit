@@ -1,31 +1,37 @@
 /**
  * demo-b1 pure window-fit math (starter-local; no library changes).
  *
- * Model (Design B, single source of truth for MascotView):
- * - The mascot window is sized and positioned ONCE (at boot) to the largest
- *   content union — the open-menu union (mascot + arc + pad). The idle
- *   content (the mascot only) fits inside it; the extra area is transparent
- *   and click-through under K10 passthrough.
- * - Menu open/close therefore never calls setSize/setPosition: transitions
- *   are content-only inside the fixed transparent surface. This removes the
- *   macOS blink by construction: no per-toggle native resize/move pair can
- *   be composited as NEW size at OLD origin.
+ * Model (Design B amended for MEGA-240 — state-sized window, single source of
+ * truth for MascotView):
+ * - The mascot window bounds follow the VISIBLE content per state. Collapsed
+ *   (menu closed) the window fits the mascot plus any visible transient
+ *   content (bubble/badge) — the icon-sized window can no longer overlap
+ *   neighbouring apps even where K10 passthrough toggling misbehaves
+ *   (Windows/WebView2 has no per-pixel alpha hit-test; see tauri#2090,
+ *   wails#6088, tauri#15947). Menu open grows the window to the open-menu
+ *   union (mascot + arc + pad) BEFORE the spawn wave plays; collapse shrinks
+ *   AFTER the close wave has fully finished (the flying discs must not clip).
+ * - The one-frame resize/move pair problem (why the original Design B froze
+ *   the window: macOS composited NEW size at OLD origin between the two
+ *   native calls, blinking the pinned mascot — removed in 342df70) is solved
+ *   by a compensating content translate applied between `setSize` and
+ *   `setPosition` (see MascotView `applyWindowFit`): every intermediate frame
+ *   keeps the content at its current screen position, so the size/origin
+ *   swap is invisible. This module stays pure math and per-state; the
+ *   transition ordering lives in the view.
  * - The mascot is pinned bottom-centre inside the window by CSS
  *   (`.fit-shift` at left:50%/bottom:0), so its window-local position is a
  *   pure function of the window size — identical in both states.
- * - The one-time fit chooses the window rect so the mascot's SCREEN position
- *   is identical before and after it. Only a work-area clamp may move the
+ * - Each fit chooses the window rect so the mascot's SCREEN position is
+ *   identical before and after it. Only a work-area clamp may move the
  *   window away from the ideal position; the clamp delta is compensated by a
- *   content translate (`shift`) that likewise never changes on open/close —
- *   EXCEPT downward: the mascot is bottom-pinned at the window's bottom edge
- *   (padding grows above+sides only), so a positive y compensation would push
- *   it PAST that edge and clip it. The y compensation is therefore capped at
- *   the mascot's bottom edge; when the cap binds (window clamped up against
- *   the work-area bottom, e.g. by a taskbar), the mascot moves UP with the
- *   window — it yields to the work-area edge like any OS window, never cut.
- *   After a native drag or a monitor/scale change the window is re-clamped
- *   ONCE via `clampFixedWindow` (window-only move; the same "moves with the
- *   window" behaviour), not per menu toggle.
+ *   content translate (`shift`) — EXCEPT downward: the mascot is
+ *   bottom-pinned at the window's bottom edge (padding grows above+sides
+ *   only), so a positive y compensation would push it PAST that edge and
+ *   clip it. The y compensation is therefore capped at the mascot's bottom
+ *   edge; when the cap binds (window clamped up against the work-area
+ *   bottom, e.g. by a taskbar), the mascot moves UP with the window — it
+ *   yields to the work-area edge like any OS window, never cut.
  *
  * All coordinates are LOGICAL px. Angles/geometry follow K7 arc-anchor: the
  * arc centre sits `headGap` px above the mascot's top edge, centred.
@@ -56,21 +62,34 @@ export interface DemoFitInput {
   radius: number;
   /** Menu disc size. */
   itemSize: number;
-  /** Transparent padding kept around the open-menu content union. */
+  /** Transparent padding kept around the content union (above + sides). */
   menuPad: number;
+  /**
+   * Content state whose union the window must cover. `"open"` sizes to the
+   * menu arc union (the largest state); `"collapsed"` sizes to the mascot
+   * only. Default `"open"` (the pre-MEGA-240 fixed-window behaviour).
+   */
+  state?: "open" | "collapsed";
+  /**
+   * Additional VISIBLE content rects (speech bubble, badge) in CURRENT
+   * window-local logical coords, already stripped of any `shift` translate
+   * the caller applies. Included in the union for both states so transient
+   * content is never clipped by the state-sized window.
+   */
+  extraRects?: readonly Rect[];
 }
 
 export interface DemoFitResult {
-  /** Fixed window rect (logical screen coords); identical in both states. */
+  /** Window rect (logical screen coords) covering the requested state union. */
   window: Rect;
   /** Content compensation translate (logical px); zero unless clamped. The
    * y component is capped so the bottom-pinned mascot never passes the
    * window's bottom edge (when the cap binds, the mascot moves with the
    * window instead of being clipped). */
   shift: Point;
-  /** Mascot bounds in the fixed window coords (post-shift). */
+  /** Mascot bounds in the fitted window coords (post-shift). */
   anchor: Rect;
-  /** Mascot top-left in the fixed window (post-shift). */
+  /** Mascot top-left in the fitted window (post-shift). */
   mascotLocal: Point;
 }
 
@@ -83,15 +102,16 @@ function clampRange(pos: number, size: number, areaPos: number, areaSize: number
 }
 
 /**
- * Computes the FIXED window rect that fits the open-menu content union,
+ * Computes the window rect that fits the requested content-state union
+ * (`"open"` menu arc, or `"collapsed"` mascot-only plus any `extraRects`),
  * keeping the mascot's screen position identical to its position inside
  * `input.window` (the CSS bottom-centre pin derives that from the current
- * window rect). The result does not depend on any open/close state: the
- * starter applies it once at boot; `anchor` is then constant for the
- * RadialMenu across menu transitions. A work-area clamp is compensated by
- * `shift` so the mascot still stays put — except that the downward (y)
- * compensation is capped at the window's bottom edge: the bottom-pinned
- * mascot is never clipped; near work-area edges it moves up with the window.
+ * window rect). Pure per-call: the caller applies the result whenever the
+ * content state changes; `anchor`/`shift` describe the RETURNED rect and are
+ * valid until the next fit. A work-area clamp is compensated by `shift` so
+ * the mascot still stays put — except that the downward (y) compensation is
+ * capped at the window's bottom edge: the bottom-pinned mascot is never
+ * clipped; near work-area edges it moves up with the window.
  */
 export function demoWindowFit(input: DemoFitInput): DemoFitResult {
   const m = input.mascot;
@@ -106,16 +126,34 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     y: input.window.y + mascotLocalNow.y,
   };
 
-  // Content union bounds relative to the mascot's top-left. The arc spans
-  // angles -180..0 (upper half): discs sit at or above the arc centre line.
-  // reach = disc-centre radius + half a disc → bound of the outermost disc box.
-  // This is the LARGEST content state (menu open); the fixed window always
-  // uses it so the idle content fits with room to spare.
-  const reach = input.radius + input.itemSize / 2;
-  const minX = m / 2 - reach;
-  const maxX = m / 2 + reach;
-  const minY = -(input.headGap + reach);
-  const maxY = Math.max(m, input.itemSize / 2 - input.headGap);
+  // Content union bounds relative to the mascot's top-left.
+  let minX: number;
+  let maxX: number;
+  let minY: number;
+  let maxY: number;
+  if ((input.state ?? "open") === "open") {
+    // The arc spans angles -180..0 (upper half): discs sit at or above the
+    // arc centre line. reach = disc-centre radius + half a disc → bound of
+    // the outermost disc box. This is the LARGEST content state.
+    const reach = input.radius + input.itemSize / 2;
+    minX = m / 2 - reach;
+    maxX = m / 2 + reach;
+    minY = -(input.headGap + reach);
+    maxY = Math.max(m, input.itemSize / 2 - input.headGap);
+  } else {
+    // Collapsed: the mascot box alone; visible transient content is unioned
+    // below. Both keep the bottom flush (maxY >= m) for the CSS pin.
+    minX = 0;
+    maxX = m;
+    minY = 0;
+    maxY = m;
+  }
+  for (const r of input.extraRects ?? []) {
+    minX = Math.min(minX, r.x - mascotLocalNow.x);
+    minY = Math.min(minY, r.y - mascotLocalNow.y);
+    maxX = Math.max(maxX, r.x + r.width - mascotLocalNow.x);
+    maxY = Math.max(maxY, r.y + r.height - mascotLocalNow.y);
+  }
 
   // Padding grows above + sides only — the bottom edge stays exactly at the
   // mascot's bottom so the CSS bottom-centre pin is exact (bottom padding
@@ -156,23 +194,4 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     anchor: { x: mascotLocal.x, y: mascotLocal.y, width: m, height: m },
     mascotLocal,
   };
-}
-
-/**
- * Re-clamps a fixed-size window into the work area after a native drag or a
- * monitor/scale change. Returns the clamped rect — the caller moves the
- * WINDOW only (setPosition); the mascot stays pinned at its constant
- * window-local position and moves with it (the accepted behaviour near
- * edges). The window SIZE is untouched, so the mascot's local position — a
- * pure function of the size — and with it the arc anchorRect never change.
- * Deliberately stateless: no content shift is produced or consumed
- * (contentShift/anchorRect are boot-constant; a shift update here is what
- * desynced the arc from the mascot in the round-1 design). Identity when
- * the window is already inside. Called ONCE per settle — never per menu
- * open/close.
- */
-export function clampFixedWindow(window: Rect, workArea: Rect): Rect {
-  const cx = clampRange(window.x, window.width, workArea.x, workArea.width);
-  const cy = clampRange(window.y, window.height, workArea.y, workArea.height);
-  return { ...window, x: cx, y: cy };
 }

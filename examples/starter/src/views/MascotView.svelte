@@ -140,6 +140,12 @@
   /** An external move that raced an unconfirmed own operation; applied as
    *  soon as the correlation resolves (never lost). */
   let deferredMove: Point | null = null;
+  /** Bumped on EVERY accepted geometry change (own analytic writes, external
+   *  event accepts, deferred-ride applications). A fit captures the version
+   *  it computed from and refuses to write its result if newer events have
+   *  superseded it — an in-flight fit can never clobber a newer external
+   *  move (review round 8). */
+  let geomVersion = 0;
   /** An own move/resize unconfirmed for this long is considered lost. */
   const PENDING_RECONCILE_MS = 2000;
   /** Sub-pixel tolerance for logical↔physical conversions. */
@@ -176,6 +182,7 @@
       y: winSizeLogical.h - mascotSize,
     };
     mascotScreenLogical = { x: origin.x + pin.x, y: origin.y + pin.y };
+    geomVersion += 1;
     scheduleReClamp();
   }
 
@@ -211,10 +218,17 @@
     }
     if (pendingPos) {
       if (matches(pendingPos)) {
-        pendingPos = null; // ACK of our own move (early ACKs included)
+        // ACK of our own move (early ACKs included): the OS committed this
+        // origin — sync the tracked position exactly.
+        mascotScreenLogical = {
+          x: pendingPos.x + (winSizeLogical.w - mascotSize) / 2,
+          y: pendingPos.y + winSizeLogical.h - mascotSize,
+        };
+        pendingPos = null;
         if (!pendingSize && deferredMove) {
           rideTo(deferredMove); // a racing external move is applied now
           deferredMove = null;
+          geomVersion += 1;
         }
         return;
       }
@@ -265,10 +279,14 @@
     }
     if (pendingSize) {
       if (matches(pendingSize)) {
-        pendingSize = null; // ACK of our own resize
+        // ACK of our own resize (early ACKs included): the OS committed this
+        // size — sync the tracked size exactly.
+        winSizeLogical = { w: pendingSize.w, h: pendingSize.h };
+        pendingSize = null;
         if (!pendingPos && deferredMove) {
           rideTo(deferredMove);
           deferredMove = null;
+          geomVersion += 1;
         }
         return;
       }
@@ -280,6 +298,7 @@
       return;
     }
     winSizeLogical = { w, h };
+    geomVersion += 1;
     scheduleReClamp();
   }
 
@@ -363,6 +382,10 @@
         width: winSizeLogical.w,
         height: winSizeLogical.h,
       };
+      // The geometry version this fit is based on: if newer accepted events
+      // (an external move riding with the window) arrive while our natives
+      // are in flight, our post-await writes must NOT clobber them.
+      const gen = geomVersion;
       const monitor = await mascotMonitor();
       const wa = monitor.workArea;
       const fit = demoWindowFit({
@@ -413,11 +436,17 @@
           scheduleReClamp();
           throw err;
         }
-        winSizeLogical = { w: fit.window.width, h: fit.window.height };
-        mascotScreenLogical = {
-          x: fit.window.x + fit.anchor.x,
-          y: fit.window.y + fit.anchor.y,
-        };
+        if (gen === geomVersion) {
+          // No newer accepted event during the natives: land our analytic
+          // state. Otherwise a newer external move (or fit) already owns the
+          // tracked state — keep it; the settle re-fits from it.
+          winSizeLogical = { w: fit.window.width, h: fit.window.height };
+          mascotScreenLogical = {
+            x: fit.window.x + fit.anchor.x,
+            y: fit.window.y + fit.anchor.y,
+          };
+          geomVersion += 1;
+        }
       }
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };

@@ -193,7 +193,6 @@ test("edge clamps: mascot rides with the window, duplicate fit is a no-op, colla
     state: "open",
   });
   assert.deepEqual(open2.window, open1.window, "duplicate open: same window");
-    mascotScreen(open2.window, open2.mascotLocal),
 
   // Collapse keeps the mascot at its yielded spot (no drift, no overlap
   // regression), fully inside and on screen.
@@ -207,7 +206,6 @@ test("edge clamps: mascot rides with the window, duplicate fit is a no-op, colla
     menuPad: 8,
     state: "collapsed",
   });
-    mascotScreen(collapse.window, collapse.mascotLocal),
   const mScreen2 = {
     x: collapse.window.x + collapse.mascotLocal.x,
     y: collapse.window.y + collapse.mascotLocal.y,

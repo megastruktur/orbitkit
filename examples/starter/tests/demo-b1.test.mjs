@@ -278,12 +278,19 @@ test("MEGA-240: window setters flow through the single state-driven fit", () => 
     "applyWindowFit applies no content translate"
   );
   assert.ok(
-    /if \(!fitRectPhys\)/.test(fitBody) && /fitRectPhys\./.test(fitBody),
-    "fits compute from the tracked fitRectPhys state (boot-read guarded)"
+    /mascotScreenLogical/.test(fitBody) && /winSizeLogical/.test(fitBody),
+    "fits compute from the tracked mascot-screen/window-size state"
   );
   assert.ok(
-    view.includes("onMoved") && view.includes("onResized"),
-    "external moves reconcile via onMoved/onResized events"
+    !/outerPosition\(|innerSize\(/.test(fitBody.replace(
+      /if \(mascotScreenLogical === null[\s\S]*?\n      \}/,
+      ""
+    )),
+    "no OS geometry reads outside the boot guard (tears impossible)"
+  );
+  assert.ok(
+    /handleMascotWindowMoved/.test(view) && /handleMascotWindowResized/.test(view),
+    "external moves reconcile via correlated onMoved/onResized handlers"
   );
   // The collapse shrink is wave-delayed: closeMenu defers through
   // scheduleCollapseFit (fitState flips after the closing wave), so the

@@ -113,16 +113,30 @@
   let fitChain: Promise<void> = Promise.resolve();
   /** Pending post-close-wave collapse fit (see closeMenu). */
   let closeFitTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The window rect in PHYSICAL px as this view believes the OS holds it:
-   *  updated by our own native applies and by onMoved/onResized events.
-   *  Fits compute from this state, never from fresh OS reads — async WMs
-   *  serve torn position/size pairs (proving round 4). */
-  let fitRectPhys: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  } | null = null;
+
+  // --- Geometry state (proving round 4/5) ---------------------------------
+  // Tracked as TWO independent, individually-consistent fields instead of a
+  // window rect: the rendered mascot screen position and the window size.
+  // Fits reconstruct the window rect from them analytically (pin math), so
+  // no event can ever produce a torn position/size mix:
+  // - our own applies write both fields together (analytically);
+  // - onMoved re-derives only the position (payload + current pin);
+  // - onResized writes only the size (the pin keeps the mascot at its
+  //   screen spot by construction).
+  // Delayed echoes of PREVIOUS operations are filtered by pending
+  // correlation: events matching what we last asked for confirm it, events
+  // that disagree while an own operation is unconfirmed are stale and
+  // ignored; after PENDING_RECONCILE_MS an unconfirmed own operation is
+  // considered lost and events are accepted again (bounded reconciliation).
+  let mascotScreenLogical: Point | null = null;
+  let winSizeLogical: { w: number; h: number } | null = null;
+  let pendingPos: Point | null = null;
+  let pendingSize: { w: number; h: number } | null = null;
+  let pendingAt = 0;
+  /** An own move/resize unconfirmed for this long is considered lost. */
+  const PENDING_RECONCILE_MS = 2000;
+  /** Sub-pixel tolerance for logical↔physical conversions. */
+  const PX_EPSILON = 0.75;
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -140,6 +154,74 @@
     }
   }
 
+  function sameRect(a: Rect, b: Rect): boolean {
+    return (
+      a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+    );
+  }
+
+  /**
+   * onMoved handler (physical payload). Confirms a pending own move, or —
+   * when nothing is pending — accepts the move as external: the icon rides
+   * with the window (position re-derived from the payload and the current
+   * pin). Stale echoes of a previous operation are ignored while our own
+   * move is unconfirmed.
+   */
+  async function handleMascotWindowMoved(payload: { x: number; y: number }): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (mascotScreenLogical === null || winSizeLogical === null) return;
+    const scale = await getCurrentWindow().scaleFactor();
+    const x = payload.x / scale;
+    const y = payload.y / scale;
+    if (pendingPos) {
+      if (
+        Math.abs(pendingPos.x - x) <= PX_EPSILON &&
+        Math.abs(pendingPos.y - y) <= PX_EPSILON
+      ) {
+        pendingPos = null; // own move confirmed
+      }
+      // Unconfirmed own move: this payload is either its delayed echo or an
+      // external race — do not roll the tracked position back. The
+      // PENDING_RECONCILE_MS timeout re-opens external reconciliation.
+      return;
+    }
+    // Confirmed external move: the mascot rides with the window.
+    const pin = {
+      x: (winSizeLogical.w - mascotSize) / 2,
+      y: winSizeLogical.h - mascotSize,
+    };
+    mascotScreenLogical = { x: x + pin.x, y: y + pin.y };
+    scheduleReClamp();
+  }
+
+  /**
+   * onResized handler (physical payload). Confirms a pending own resize;
+   * stale echoes are ignored while our own resize is unconfirmed; a
+   * confirmed external resize updates the size only — the mascot's screen
+   * position does not depend on it.
+   */
+  async function handleMascotWindowResized(payload: {
+    width: number;
+    height: number;
+  }): Promise<void> {
+    if (!fitContentEnabled) return;
+    if (mascotScreenLogical === null || winSizeLogical === null) return;
+    const scale = await getCurrentWindow().scaleFactor();
+    const w = payload.width / scale;
+    const h = payload.height / scale;
+    if (pendingSize) {
+      if (
+        Math.abs(pendingSize.w - w) <= PX_EPSILON &&
+        Math.abs(pendingSize.h - h) <= PX_EPSILON
+      ) {
+        pendingSize = null; // own resize confirmed
+      }
+      return;
+    }
+    winSizeLogical = { w, h };
+    scheduleReClamp();
+  }
+
   /**
    * MEGA-240: sizes and positions the window to the CURRENT content state
    * ("open" menu-arc union / "collapsed" mascot + visible bubble/badge),
@@ -150,14 +232,13 @@
    * drifts re-fits). Idempotent: a fit that would not change the window
    * makes no native calls.
    *
-   * Proving round 4: the fit computes from the VIEW'S OWN `fitRectPhys`
-   * (updated by our native applies and by onMoved/onResized events), NEVER
-   * from a fresh OS read — async window managers serve torn position/size
-   * pairs (new position, stale size), and any read-based re-fit can
-   * teleport the window. The OS read happens exactly once at boot; after
-   * that the reconcile loop is event-driven: real external moves arrive as
-   * onMoved/onResized, refresh `fitRectPhys`, and the debounced settle
-   * re-fits from the corrected rect (the explicit reconcile path).
+   * Proving rounds 4/5: the fit computes from the view's OWN geometry state
+   * (`mascotScreenLogical` + `winSizeLogical` — the reconstructed rect is
+   * analytically consistent by construction) and NEVER from a fresh OS
+   * read — async WMs serve torn position/size pairs. The OS is read exactly
+   * once at boot. External moves/resizes arrive as onMoved/onResized,
+   * correlate against our pending applies (stale echoes ignored), and the
+   * debounced settle re-fits from the corrected state — the reconcile path.
    */
   async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
     if (!fitContentEnabled) return;
@@ -165,20 +246,39 @@
     const win = getCurrentWindow();
     try {
       const scale = await win.scaleFactor();
-      if (!fitRectPhys) {
+      if (mascotScreenLogical === null || winSizeLogical === null) {
         // Boot only: the window has existed since before this view mounted,
         // its state is long-settled. Later geometry comes from events.
         const [pos, inner] = await Promise.all([
           win.outerPosition(),
           win.innerSize(),
         ]);
-        fitRectPhys = { x: pos.x, y: pos.y, width: inner.width, height: inner.height };
+        winSizeLogical = {
+          w: inner.width / scale,
+          h: inner.height / scale,
+        };
+        mascotScreenLogical = {
+          x: pos.x / scale + (winSizeLogical.w - mascotSize) / 2,
+          y: pos.y / scale + winSizeLogical.h - mascotSize,
+        };
       }
+      // Own operations unconfirmed for too long are considered lost: reopen
+      // external event reconciliation (bounded, never silent forever).
+      if (Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+        pendingPos = null;
+        pendingSize = null;
+      }
+      // Reconstruct the current window rect analytically from the tracked
+      // state — always a consistent pair, immune to event ordering.
+      const pinNow = {
+        x: (winSizeLogical.w - mascotSize) / 2,
+        y: winSizeLogical.h - mascotSize,
+      };
       const cur = {
-        x: fitRectPhys.x / scale,
-        y: fitRectPhys.y / scale,
-        width: fitRectPhys.width / scale,
-        height: fitRectPhys.height / scale,
+        x: mascotScreenLogical.x - pinNow.x,
+        y: mascotScreenLogical.y - pinNow.y,
+        width: winSizeLogical.w,
+        height: winSizeLogical.h,
       };
       const monitor = await mascotMonitor();
       const wa = monitor.workArea;
@@ -198,13 +298,7 @@
         state,
         extraRects: contentRects(),
       });
-      // Sub-pixel drift tolerance: fitRectPhys ↔ logical conversions can
-      // wiggle by a fraction of a pixel, that must not retrigger natives.
-      const unchanged =
-        Math.abs(fit.window.x - cur.x) < 0.75 &&
-        Math.abs(fit.window.y - cur.y) < 0.75 &&
-        Math.abs(fit.window.width - cur.width) < 0.75 &&
-        Math.abs(fit.window.height - cur.height) < 0.75;
+      const unchanged = sameRect(fit.window, cur);
       // AnchorRect in the fitted window coords; the RadialMenu reads it
       // reactively when it mounts.
       anchorRect = fit.anchor;
@@ -216,13 +310,15 @@
         // there is no content translate to clip or drift.
         await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
         await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        winSizeLogical = { w: fit.window.width, h: fit.window.height };
+        mascotScreenLogical = {
+          x: fit.window.x + fit.anchor.x,
+          y: fit.window.y + fit.anchor.y,
+        };
+        pendingPos = { x: fit.window.x, y: fit.window.y };
+        pendingSize = { w: fit.window.width, h: fit.window.height };
+        pendingAt = Date.now();
       }
-      fitRectPhys = {
-        x: Math.round(fit.window.x * scale),
-        y: Math.round(fit.window.y * scale),
-        width: Math.round(fit.window.width * scale),
-        height: Math.round(fit.window.height * scale),
-      };
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };
     } catch (err: unknown) {
@@ -449,31 +545,16 @@
       fitPromise = queueFit("collapsed");
       const win = getCurrentWindow();
       // Event-driven geometry reconcile: real external moves/resizes (native
-      // drag, roam steps, WM) refresh the view's geometry state and the
-      // debounced settle re-fits from the corrected rect. These events also
-      // fire for our own applies — the settle then finds nothing to do.
+      // drag, roam steps, WM) are correlated against our pending applies in
+      // the handlers (stale echoes of previous operations are ignored) and
+      // the debounced settle re-fits from the corrected state. These events
+      // also fire for our own applies — they confirm the pending operation
+      // and the settle then finds nothing to do.
       void win
-        .onMoved((evt) => {
-          if (!fitRectPhys) return;
-          fitRectPhys = {
-            x: evt.payload.x,
-            y: evt.payload.y,
-            width: fitRectPhys.width,
-            height: fitRectPhys.height,
-          };
-          scheduleReClamp();
-        })
+        .onMoved((evt) => void handleMascotWindowMoved(evt.payload))
         .then((fn) => unlisteners.push(fn));
       void win
-        .onResized((evt) => {
-          if (!fitRectPhys) return;
-          fitRectPhys = {
-            ...fitRectPhys,
-            width: evt.payload.width,
-            height: evt.payload.height,
-          };
-          scheduleReClamp();
-        })
+        .onResized((evt) => void handleMascotWindowResized(evt.payload))
         .then((fn) => unlisteners.push(fn));
       void win.onScaleChanged(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
     }

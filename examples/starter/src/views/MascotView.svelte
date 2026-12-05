@@ -113,9 +113,16 @@
   let fitChain: Promise<void> = Promise.resolve();
   /** Pending post-close-wave collapse fit (see closeMenu). */
   let closeFitTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Logical rect this view last applied natively; the geometry sampler
-   *  converges against it so async-WM tears never reach the fit math. */
-  let lastApplied: Rect | null = null;
+  /** The window rect in PHYSICAL px as this view believes the OS holds it:
+   *  updated by our own native applies and by onMoved/onResized events.
+   *  Fits compute from this state, never from fresh OS reads — async WMs
+   *  serve torn position/size pairs (proving round 4). */
+  let fitRectPhys: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null = null;
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -133,12 +140,6 @@
     }
   }
 
-  function sameRect(a: Rect, b: Rect): boolean {
-    return (
-      a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
-    );
-  }
-
   /**
    * MEGA-240: sizes and positions the window to the CURRENT content state
    * ("open" menu-arc union / "collapsed" mascot + visible bubble/badge),
@@ -148,44 +149,38 @@
    * a compensating translate both clips the menu arc at screen edges and
    * drifts re-fits). Idempotent: a fit that would not change the window
    * makes no native calls.
+   *
+   * Proving round 4: the fit computes from the VIEW'S OWN `fitRectPhys`
+   * (updated by our native applies and by onMoved/onResized events), NEVER
+   * from a fresh OS read — async window managers serve torn position/size
+   * pairs (new position, stale size), and any read-based re-fit can
+   * teleport the window. The OS read happens exactly once at boot; after
+   * that the reconcile loop is event-driven: real external moves arrive as
+   * onMoved/onResized, refresh `fitRectPhys`, and the debounced settle
+   * re-fits from the corrected rect (the explicit reconcile path).
    */
   async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
     if (!fitContentEnabled) return;
     if (gesture.isDragged) return; // the post-drop settle re-fits
     const win = getCurrentWindow();
     try {
-      const readRect = async () => {
-        const [pos, inner, scale] = await Promise.all([
+      const scale = await win.scaleFactor();
+      if (!fitRectPhys) {
+        // Boot only: the window has existed since before this view mounted,
+        // its state is long-settled. Later geometry comes from events.
+        const [pos, inner] = await Promise.all([
           win.outerPosition(),
           win.innerSize(),
-          win.scaleFactor(),
         ]);
-        return {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: inner.width / scale,
-          height: inner.height / scale,
-        };
-      };
-      // X11/GTK (and macOS to a lesser degree) propagate move/resize
-      // asynchronously: a fit that runs right after another one — toggleMenu
-      // awaits its fit, then flips `fitState`, which re-fits through the
-      // effect — can read the NEW position with the OLD size (or vice
-      // versa) and compute from torn geometry, teleporting the window
-      // (proving round 3, defect 1). Sample until the read converges to what
-      // this fit last applied, or to two consecutive equal reads (an external
-      // move settled), bounded.
-      let cur = await readRect();
-      let stable = 0;
-      for (let samples = 0; samples < 10; samples += 1) {
-        if (lastApplied && sameRect(cur, lastApplied)) break;
-        await new Promise((resolve) => setTimeout(resolve, 60));
-        const next = await readRect();
-        stable = sameRect(next, cur) ? stable + 1 : 0;
-        cur = next;
-        if (stable >= 2) break;
+        fitRectPhys = { x: pos.x, y: pos.y, width: inner.width, height: inner.height };
       }
-      const [scale, monitor] = await Promise.all([win.scaleFactor(), mascotMonitor()]);
+      const cur = {
+        x: fitRectPhys.x / scale,
+        y: fitRectPhys.y / scale,
+        width: fitRectPhys.width / scale,
+        height: fitRectPhys.height / scale,
+      };
+      const monitor = await mascotMonitor();
       const wa = monitor.workArea;
       const fit = demoWindowFit({
         window: cur,
@@ -203,7 +198,13 @@
         state,
         extraRects: contentRects(),
       });
-      const unchanged = sameRect(fit.window, cur);
+      // Sub-pixel drift tolerance: fitRectPhys ↔ logical conversions can
+      // wiggle by a fraction of a pixel, that must not retrigger natives.
+      const unchanged =
+        Math.abs(fit.window.x - cur.x) < 0.75 &&
+        Math.abs(fit.window.y - cur.y) < 0.75 &&
+        Math.abs(fit.window.width - cur.width) < 0.75 &&
+        Math.abs(fit.window.height - cur.height) < 0.75;
       // AnchorRect in the fitted window coords; the RadialMenu reads it
       // reactively when it mounts.
       anchorRect = fit.anchor;
@@ -216,7 +217,12 @@
         await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
         await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
       }
-      lastApplied = { ...fit.window };
+      fitRectPhys = {
+        x: Math.round(fit.window.x * scale),
+        y: Math.round(fit.window.y * scale),
+        width: Math.round(fit.window.width * scale),
+        height: Math.round(fit.window.height * scale),
+      };
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };
     } catch (err: unknown) {
@@ -442,9 +448,33 @@
     if (fitContentEnabled) {
       fitPromise = queueFit("collapsed");
       const win = getCurrentWindow();
-      // Post-drag / monitor-change one-shot settle re-fit (clamped once at a
-      // settle point, never continuously while moves stream in).
-      void win.onMoved(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
+      // Event-driven geometry reconcile: real external moves/resizes (native
+      // drag, roam steps, WM) refresh the view's geometry state and the
+      // debounced settle re-fits from the corrected rect. These events also
+      // fire for our own applies — the settle then finds nothing to do.
+      void win
+        .onMoved((evt) => {
+          if (!fitRectPhys) return;
+          fitRectPhys = {
+            x: evt.payload.x,
+            y: evt.payload.y,
+            width: fitRectPhys.width,
+            height: fitRectPhys.height,
+          };
+          scheduleReClamp();
+        })
+        .then((fn) => unlisteners.push(fn));
+      void win
+        .onResized((evt) => {
+          if (!fitRectPhys) return;
+          fitRectPhys = {
+            ...fitRectPhys,
+            width: evt.payload.width,
+            height: evt.payload.height,
+          };
+          scheduleReClamp();
+        })
+        .then((fn) => unlisteners.push(fn));
       void win.onScaleChanged(() => scheduleReClamp()).then((fn) => unlisteners.push(fn));
     }
     if (passthroughEnabled) {

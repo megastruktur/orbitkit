@@ -269,16 +269,21 @@ test("MEGA-240: window setters flow through the single state-driven fit", () => 
     nativesIn(fitBody),
     "setSize/setPosition appear only in applyWindowFit"
   );
-  // Proving round 3 strategy: NO content translate — the window clamps and
-  // the mascot rides (all menu discs stay inside the clamped window); native
-  // geometry reads are stabilized so re-fits never compute from torn state.
+  // Proving round 4 strategy: NO content translate — the window clamps and
+  // the mascot rides (all menu discs stay inside the clamped window); fits
+  // compute from the view's own fitRectPhys state (never from fresh OS
+  // reads, which async WMs serve torn), with event-driven reconcile.
   assert.ok(
     !/contentShift\s*=/.test(fitBody) && !/fit\.shift/.test(fitBody),
     "applyWindowFit applies no content translate"
   );
   assert.ok(
-    fitBody.includes("readRect") && /samples\s*</.test(fitBody),
-    "geometry reads are sampled until stable (async WM tear guard)"
+    /if \(!fitRectPhys\)/.test(fitBody) && /fitRectPhys\./.test(fitBody),
+    "fits compute from the tracked fitRectPhys state (boot-read guarded)"
+  );
+  assert.ok(
+    view.includes("onMoved") && view.includes("onResized"),
+    "external moves reconcile via onMoved/onResized events"
   );
   // The collapse shrink is wave-delayed: closeMenu defers through
   // scheduleCollapseFit (fitState flips after the closing wave), so the

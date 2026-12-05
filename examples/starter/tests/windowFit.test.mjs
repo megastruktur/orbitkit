@@ -95,6 +95,58 @@ test("collapsed fit unions visible transient content (bubble) and keeps it insid
     "bubble fully inside the fitted collapsed window (never clipped)");
 });
 
+test("asymmetric badge: anchor equals the real CSS pin and the badge stays inside", () => {
+  // Reviewer probe case (REJECT item 3): badge sticking out to the right of
+  // the mascot in the 296x296 window. The old union-anchored math returned
+  // anchor.x=8 while the CSS pin renders the mascot at x=15, clipping the
+  // badge's right edge.
+  const badge = { x: 176, y: 180, width: 34, height: 20 };
+  const r = demoWindowFit({ ...BASE, state: "collapsed", extraRects: [badge] });
+  // W = max(96 - 2*(-8), 2*(110+8) - 96) = max(112, 140) = 140; H = 96+28 = 124.
+  assert.equal(r.window.width, 140);
+  assert.equal(r.window.height, 124);
+  // The layout is pin-anchored: the fit's mascot-local position must equal
+  // the real CSS bottom-centre pin (translate included) — by construction.
+  const css = {
+    x: (r.window.width - BASE.mascot) / 2 + r.shift.x,
+    y: r.window.height - BASE.mascot + r.shift.y,
+  };
+  assert.equal(r.anchor.x, css.x, "anchor.x matches the real CSS pin");
+  assert.equal(r.anchor.y, css.y, "anchor.y matches the real CSS pin");
+  assert.deepEqual(r.mascotLocal, { x: 22, y: 28 });
+  assert.deepEqual(mascotScreen(r), { x: 1060, y: 680 },
+    "mascot screen position preserved with an asymmetric extra rect");
+  // Badge in the new window (pin-relative offsets are size-independent):
+  // old rel-pin (28,-116); new pin at (70,124) → window-local (98,8).
+  const bLocal = { x: 98, y: 8 };
+  assert.ok(bLocal.x >= 0 && bLocal.y >= 0 &&
+    bLocal.x + badge.width <= r.window.width &&
+    bLocal.y + badge.height <= r.window.height,
+    "asymmetric badge fully inside the fitted window (never clipped)");
+});
+
+test("asymmetric badge fit is idempotent at its own rect", () => {
+  const badge = { x: 176, y: 180, width: 34, height: 20 };
+  const fit = demoWindowFit({ ...BASE, state: "collapsed", extraRects: [badge] });
+  // Re-fit from the fitted window: the badge's pin-relative offset (28,-116)
+  // is size-independent, so in the fitted window it sits at (98,8).
+  const badge2 = {
+    x: badge.x + (fit.mascotLocal.x - 100),
+    y: badge.y + (fit.mascotLocal.y - 200),
+    width: badge.width,
+    height: badge.height,
+  };
+  const again = demoWindowFit({
+    ...BASE,
+    window: fit.window,
+    state: "collapsed",
+    extraRects: [badge2],
+  });
+  assert.deepEqual(again.window, fit.window, "rect stable across re-fit");
+  assert.deepEqual(again.anchor, fit.anchor, "anchor stable across re-fit");
+  assert.deepEqual(again.shift, fit.shift, "shift stable across re-fit");
+});
+
 test("collapsed fit is idempotent at its own rect (no drift)", () => {
   const fit = demoWindowFit({ ...BASE, state: "collapsed" });
   const again = demoWindowFit({ ...BASE, window: fit.window, state: "collapsed" });

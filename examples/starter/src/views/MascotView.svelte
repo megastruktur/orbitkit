@@ -189,17 +189,24 @@
       // reads it reactively when it mounts.
       anchorRect = fit.anchor;
       if (!unchanged) {
-        // Cancel the pin delta the resize alone would introduce: after
-        // `setSize` (origin unchanged) the bottom-centre pin sits at
-        // cur + (Δw/2, Δh); shifting the content by the negation keeps it at
-        // its current screen spot until `setPosition` lands the final rect.
-        contentShift = {
-          x: contentShift.x + (cur.width - fit.window.width) / 2,
-          y: contentShift.y + (cur.height - fit.window.height),
-        };
+        // MEGA-240 review fix (native boundary safety): apply the FINAL clamp
+        // shift BEFORE the native pair, then resize, then move. At every
+        // intermediate boundary the mascot sits at its final in-window spot:
+        // - before the resize: old window, final shift — content unchanged
+        //   when unclamped (S2 preserves the screen spot);
+        // - after the resize, before the move: window (old origin, final
+        //   size) with the mascot at its final local position — fully
+        //   inside, because the final window must contain it there anyway;
+        // - after the move: exactly the final state.
+        // Screen-stability across the resize is mathematically impossible
+        // (the 96px content has only pad-slack in the final window), so the
+        // mascot repositions in the same frame the size changes instead of
+        // being clipped outside the native window — a CSS translate cannot
+        // draw outside the window bounds. Verified per-boundary by
+        // tests/mascotViewFlow.test.mjs.
+        contentShift = fit.shift;
         await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
         await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
-        contentShift = fit.shift;
       }
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };
@@ -323,14 +330,19 @@
    * MEGA-240: flips `fitState` to "collapsed" once the close wave is done —
    * immediately for an instant/animation-off close, otherwise after the full
    * staggered wave duration (mirroring RadialMenu's own stagger resolution).
-   * The flip drives the shrink through the fit effect. Skipped mid-drag: the
-   * post-drop settle re-fits.
+   * The flip drives the shrink through the fit effect. The flip is
+   * UNCONDITIONAL once the menu is closed — including mid-drag: a drag
+   * closes the menu instantly via closeMenuInstant, and only the NATIVE
+   * resize is deferred (applyWindowFit skips while dragging; the post-drop
+   * settle re-fits the already-collapsed target). Gating the flip itself on
+   * `isDragged` left the window at the open-menu size after a drag — the
+   * reviewer's blocking finding.
    */
   function scheduleCollapseFit(instant: boolean): void {
     cancelCloseFit();
     const apply = () => {
       closeFitTimer = null;
-      if (menuOpen || gesture.isDragged) return;
+      if (menuOpen) return;
       fitState = "collapsed";
     };
     if (

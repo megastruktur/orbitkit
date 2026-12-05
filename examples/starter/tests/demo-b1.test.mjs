@@ -245,7 +245,7 @@ function functionBody(src, name) {
   return src.slice(start);
 }
 
-test("MEGA-240: window setters flow through the single compensated fit", () => {
+test("MEGA-240: window setters flow through the single state-driven fit", () => {
   const view = readFileSync(join(root, "src/views/MascotView.svelte"), "utf8");
   // Single choke point: every setSize/setPosition in the demo-b1 region is
   // inside applyWindowFit — menu open/close reach the setters ONLY through
@@ -259,22 +259,25 @@ test("MEGA-240: window setters flow through the single compensated fit", () => {
     nativesIn(fitBody),
     "setSize/setPosition appear only in applyWindowFit"
   );
-  // Compensated swap guards the pinned mascot against the size/origin race
-  // that motivated the original Design B freeze: a compensating content
-  // translate is applied BEFORE setSize and replaced by the final clamp
-  // shift AFTER setPosition — every intermediate frame keeps the content at
-  // its current screen position.
+  // Compensated swap replaced by the final-shift-first strategy (review
+  // round 2): the final clamp shift is applied BEFORE the native pair and
+  // setSize precedes setPosition, so at every native boundary the mascot
+  // sits at its final in-window spot (fully inside, never clipped). A mid
+  // compensation translate cannot draw outside the native window bounds.
   const setSizeAt = fitBody.search(/\bsetSize\s*\(/);
   const setPosAt = fitBody.search(/\bsetPosition\s*\(/);
-  const shiftBefore = fitBody.lastIndexOf("contentShift =", setSizeAt);
-  const shiftAfter = fitBody.indexOf("contentShift =", setPosAt);
   assert.ok(
-    shiftBefore !== -1 && shiftAfter !== -1,
-    "compensating content translate applied between setSize and setPosition"
+    setSizeAt !== -1 && setPosAt !== -1 && setSizeAt < setPosAt,
+    "resize precedes move; both setters present in applyWindowFit"
+  );
+  const shiftBefore = fitBody.lastIndexOf("contentShift =", setSizeAt);
+  assert.ok(
+    shiftBefore !== -1 && shiftBefore < setSizeAt,
+    "final clamp shift applied before the native pair"
   );
   assert.ok(
-    shiftBefore < setSizeAt && setPosAt < shiftAfter,
-    "translate lands before the resize and the final shift after the move"
+    !/contentShift\s*=\s*\{\s*x: contentShift\.x \+/.test(fitBody),
+    "no intermediate compensation translate (cannot survive native bounds)"
   );
   // The collapse shrink is wave-delayed: closeMenu defers through
   // scheduleCollapseFit (fitState flips after the closing wave), so the
@@ -283,5 +286,17 @@ test("MEGA-240: window setters flow through the single compensated fit", () => {
   assert.ok(
     closeBody.includes("scheduleCollapseFit"),
     "close defers the shrink to the wave end"
+  );
+  // Review round 2, blocking finding 1: the flip must NOT be gated on the
+  // drag flag — only the native resize defers (applyWindowFit keeps its
+  // own drag skip; the post-drop settle applies the recorded state).
+  const collapseBody = functionBody(view, "scheduleCollapseFit");
+  assert.ok(
+    !collapseBody.includes("isDragged"),
+    "scheduleCollapseFit records the collapsed target even mid-drag"
+  );
+  assert.ok(
+    /\bisDragged\)/.test(fitBody),
+    "applyWindowFit still defers the native resize while dragging"
   );
 });

@@ -14,11 +14,14 @@
  * - The one-frame resize/move pair problem (why the original Design B froze
  *   the window: macOS composited NEW size at OLD origin between the two
  *   native calls, blinking the pinned mascot — removed in 342df70) is solved
- *   by a compensating content translate applied between `setSize` and
- *   `setPosition` (see MascotView `applyWindowFit`): every intermediate frame
- *   keeps the content at its current screen position, so the size/origin
- *   swap is invisible. This module stays pure math and per-state; the
- *   transition ordering lives in the view.
+ *   in the view (MascotView `applyWindowFit`) by applying the FINAL clamp
+ *   shift before the native pair and swapping size before origin: at every
+ *   native boundary the mascot sits at its final in-window spot — fully
+ *   inside, never clipped. (Screen-stability across a shrink is
+ *   mathematically impossible — the final window barely exceeds the mascot
+ *   — so the mascot repositions in the resize frame; a CSS translate cannot
+ *   draw outside the native window bounds.) This module stays pure math and
+ *   per-state; the transition strategy lives in the view.
  * - The mascot is pinned bottom-centre inside the window by CSS
  *   (`.fit-shift` at left:50%/bottom:0), so its window-local position is a
  *   pure function of the window size — identical in both states.
@@ -126,11 +129,12 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     y: input.window.y + mascotLocalNow.y,
   };
 
-  // Content union bounds relative to the mascot's top-left.
+  // Content union bounds relative to the mascot's CURRENT top-left. The
+  // bottom is flush with the mascot's bottom line by the pin construction,
+  // so only the left/top/right extents are tracked.
   let minX: number;
   let maxX: number;
   let minY: number;
-  let maxY: number;
   if ((input.state ?? "open") === "open") {
     // The arc spans angles -180..0 (upper half): discs sit at or above the
     // arc centre line. reach = disc-centre radius + half a disc → bound of
@@ -139,20 +143,20 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     minX = m / 2 - reach;
     maxX = m / 2 + reach;
     minY = -(input.headGap + reach);
-    maxY = Math.max(m, input.itemSize / 2 - input.headGap);
   } else {
     // Collapsed: the mascot box alone; visible transient content is unioned
-    // below. Both keep the bottom flush (maxY >= m) for the CSS pin.
+    // below. Bottom flush keeps the CSS pin exact.
     minX = 0;
     maxX = m;
     minY = 0;
-    maxY = m;
   }
   for (const r of input.extraRects ?? []) {
     minX = Math.min(minX, r.x - mascotLocalNow.x);
     minY = Math.min(minY, r.y - mascotLocalNow.y);
     maxX = Math.max(maxX, r.x + r.width - mascotLocalNow.x);
-    maxY = Math.max(maxY, r.y + r.height - mascotLocalNow.y);
+    // An extra rect cannot extend below the mascot's bottom line: the
+    // bottom-centre CSS pin fixes the window bottom at the mascot's bottom,
+    // so the DOM itself clips anything below it identically.
   }
 
   // Padding grows above + sides only — the bottom edge stays exactly at the
@@ -161,33 +165,40 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
   const minXp = minX - input.menuPad;
   const minYp = minY - input.menuPad;
   const maxXp = maxX + input.menuPad;
-  const maxYp = maxY;
 
-  const width = Math.ceil(maxXp - minXp);
-  const height = Math.ceil(maxYp - minYp);
-  // Where the mascot must sit inside the window so the content union starts
-  // at (0,0): the CSS pin then places it exactly there.
-  const gNew: Point = { x: -minXp, y: -minYp };
+  // MEGA-240 review fix: the CSS layout is PIN-ANCHORED (the mascot always
+  // sits at ((W-m)/2, H-m), never at the union's top-left), so the window
+  // size is derived from the containment constraints instead of assuming the
+  // union starts at (0,0):
+  //   (W-m)/2 + minXp >= 0  →  W >= m - 2*minXp      (left edge covered)
+  //   (W-m)/2 + maxXp <= W  →  W >= 2*maxXp - m      (right edge covered)
+  //   (H-m)   + minYp >= 0  →  H >= m - minYp        (top edge covered)
+  // For a symmetric union both width bounds agree (the old union-anchored
+  // result); for an asymmetric extraRect (badge sticking out one side) the
+  // larger bound wins and `mascotLocal` below IS the real CSS pin — anchor
+  // and layout can no longer disagree.
+  const width = Math.ceil(Math.max(m - 2 * minXp, 2 * maxXp - m));
+  const height = Math.ceil(m - minYp);
+  // The mascot's window-local position is the CSS pin by construction.
+  const pinLocal: Point = { x: (width - m) / 2, y: height - m };
 
   // Ideal window position keeps the mascot's screen position exactly.
-  const ideal: Point = { x: g.x - gNew.x, y: g.y - gNew.y };
-  // Clamp into the work area (size preserved). The clamp delta C moves the
-  // window by C; compensating the content by -C keeps the mascot fixed —
-  // except downward: the mascot's bottom sits exactly at the window's bottom
-  // edge (padding grows above+sides only), so a positive y compensation
-  // would push it past that edge and CLIP it. Cap the y compensation at the
-  // mascot's bottom edge; when the cap binds, the mascot rides up with the
-  // window (yields to the work-area edge, e.g. the taskbar) — never cut.
-  // (`height - m - gNew.y` is the padding slack below the mascot's bottom;
-  // it is always >= 0 because maxYp >= m.)
+  const ideal: Point = { x: g.x - pinLocal.x, y: g.y - pinLocal.y };
+  // Clamp into the work area (size preserved). The x clamp delta is
+  // compensated by the content shift so the mascot still stays put. The y
+  // compensation is capped at 0: the mascot's bottom sits exactly at the
+  // window's bottom edge (pin-local slack is zero), so a positive y
+  // compensation would clip the feet — when the cap binds (window clamped
+  // up against the work-area bottom, e.g. by a taskbar), the mascot moves
+  // UP with the window and yields to the edge like any OS window, never cut.
   const cx = clampRange(ideal.x, width, input.workArea.x, input.workArea.width);
   const cy = clampRange(ideal.y, height, input.workArea.y, input.workArea.height);
   const shift: Point = {
     x: ideal.x - cx,
-    y: Math.min(ideal.y - cy, height - m - gNew.y),
+    y: Math.min(ideal.y - cy, 0),
   };
 
-  const mascotLocal: Point = { x: gNew.x + shift.x, y: gNew.y + shift.y };
+  const mascotLocal: Point = { x: pinLocal.x + shift.x, y: pinLocal.y + shift.y };
   return {
     window: { x: cx, y: cy, width, height },
     shift,

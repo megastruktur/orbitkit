@@ -177,6 +177,9 @@
         menuPad: MENU_PAD,
         state,
         extraRects: contentRects(),
+        // The rendered mascot position includes the applied clamp translate;
+        // ignoring it makes a clamped re-fit drift (review round 2).
+        shift: contentShift,
       });
       const unchanged =
         fit.window.x === cur.x &&
@@ -189,24 +192,37 @@
       // reads it reactively when it mounts.
       anchorRect = fit.anchor;
       if (!unchanged) {
-        // MEGA-240 review fix (native boundary safety): apply the FINAL clamp
-        // shift BEFORE the native pair, then resize, then move. At every
-        // intermediate boundary the mascot sits at its final in-window spot:
-        // - before the resize: old window, final shift — content unchanged
-        //   when unclamped (S2 preserves the screen spot);
-        // - after the resize, before the move: window (old origin, final
-        //   size) with the mascot at its final local position — fully
-        //   inside, because the final window must contain it there anyway;
-        // - after the move: exactly the final state.
-        // Screen-stability across the resize is mathematically impossible
-        // (the 96px content has only pad-slack in the final window), so the
-        // mascot repositions in the same frame the size changes instead of
-        // being clipped outside the native window — a CSS translate cannot
-        // draw outside the window bounds. Verified per-boundary by
-        // tests/mascotViewFlow.test.mjs.
-        contentShift = fit.shift;
-        await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-        await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        // MEGA-240 review round 2 (native boundary safety): the new clamp
+        // shift is applied BETWEEN the two native calls, ordered by
+        // direction, so at every boundary the mascot is inside the native
+        // window:
+        // - Grow (setSize first): the enlarged window still contains the
+        //   mascot at its old local spot — growing the window by Δ moves the
+        //   pin and the opposite margin by Δ/2 each, so containment of
+        //   pin+oldShift carries over. Landing the new shift and then moving
+        //   ends at the final state.
+        // - Shrink (setPosition first): the old window keeps containing the
+        //   mascot at its old local spot after the move (same geometry);
+        //   landing the new shift and then shrinking ends at the final
+        //   state. The old window's larger pin slack covers the new (smaller)
+        //   fit's bounded clamp shift.
+        // Screen-stability across the SHRINK is mathematically impossible
+        // (the final window barely exceeds the mascot), so the mascot
+        // repositions in the resize frame instead of being clipped — a CSS
+        // translate cannot draw outside the window bounds. Verified
+        // per-boundary by tests/mascotViewFlow.test.mjs (including the
+        // right-edge clamped open -> duplicate open -> collapse sequence).
+        const grow =
+          fit.window.width >= cur.width && fit.window.height >= cur.height;
+        if (grow) {
+          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+          contentShift = fit.shift;
+          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        } else {
+          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+          contentShift = fit.shift;
+          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+        }
       }
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };

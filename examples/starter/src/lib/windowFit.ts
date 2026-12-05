@@ -13,14 +13,16 @@
  *   AFTER the close wave has fully finished (the flying discs must not clip).
  * - The one-frame resize/move pair problem (why the original Design B froze
  *   the window: macOS composited NEW size at OLD origin between the two
- *   native calls, blinking the pinned mascot — removed in 342df70) is solved
- *   in the view (MascotView `applyWindowFit`) by applying the FINAL clamp
- *   shift before the native pair and swapping size before origin: at every
- *   native boundary the mascot sits at its final in-window spot — fully
- *   inside, never clipped. (Screen-stability across a shrink is
- *   mathematically impossible — the final window barely exceeds the mascot
- *   — so the mascot repositions in the resize frame; a CSS translate cannot
- *   draw outside the native window bounds.) This module stays pure math and
+ *   native calls, blinking the pinned mascot — removed in 342df70) cannot be
+ *   fully eliminated with Tauri 2's separate setSize/setPosition: the final
+ *   window barely exceeds the mascot, so screen-stability across a shrink is
+ *   mathematically impossible. The view (MascotView `applyWindowFit`)
+ *   therefore guarantees the achievable property — the mascot is FULLY
+ *   INSIDE the native window at every native-call boundary — by ordering the
+ *   calls per direction (grow: setSize → shift → setPosition; shrink:
+ *   setPosition → shift → setSize) and landing the new clamp shift between
+ *   them; the mascot repositions within the window during the resize frame
+ *   instead of ever being clipped. This module stays pure math and
  *   per-state; the transition strategy lives in the view.
  * - The mascot is pinned bottom-centre inside the window by CSS
  *   (`.fit-shift` at left:50%/bottom:0), so its window-local position is a
@@ -80,6 +82,14 @@ export interface DemoFitInput {
    * content is never clipped by the state-sized window.
    */
   extraRects?: readonly Rect[];
+  /**
+   * Content translate CURRENTLY applied by the caller (MascotView's
+   * `contentShift`). The rendered mascot screen position is
+   * window + pin + shift, so a follow-up fit must read it — computing from
+   * the bare pin makes a clamped fit drift by the shift (review round 2,
+   * blocking finding 2). Default {x:0,y:0}.
+   */
+  shift?: Point;
 }
 
 export interface DemoFitResult {
@@ -123,10 +133,14 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     x: (input.window.width - m) / 2,
     y: input.window.height - m,
   };
-  // Mascot top-left in logical screen coords, right now.
+  // Mascot top-left in logical screen coords, right now — RENDERED
+  // position: the pin plus the content translate the caller has applied.
+  // A clamped previous fit compensates its window move with `shift`, so the
+  // bare pin would misread the position and drift on every re-fit.
+  const applied = input.shift ?? { x: 0, y: 0 };
   const g: Point = {
-    x: input.window.x + mascotLocalNow.x,
-    y: input.window.y + mascotLocalNow.y,
+    x: input.window.x + mascotLocalNow.x + applied.x,
+    y: input.window.y + mascotLocalNow.y + applied.y,
   };
 
   // Content union bounds relative to the mascot's CURRENT top-left. The

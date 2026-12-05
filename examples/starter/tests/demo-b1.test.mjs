@@ -259,21 +259,41 @@ test("MEGA-240: window setters flow through the single state-driven fit", () => 
     nativesIn(fitBody),
     "setSize/setPosition appear only in applyWindowFit"
   );
-  // Compensated swap replaced by the final-shift-first strategy (review
-  // round 2): the final clamp shift is applied BEFORE the native pair and
-  // setSize precedes setPosition, so at every native boundary the mascot
-  // sits at its final in-window spot (fully inside, never clipped). A mid
-  // compensation translate cannot draw outside the native window bounds.
+  // Review round 2 strategy: the new clamp shift is applied BETWEEN the two
+  // native calls, ordered by direction (grow: setSize → shift → setPosition;
+  // shrink: setPosition → shift → setSize), so the mascot stays inside the
+  // native window at every boundary and keeps its screen position across
+  // clamped toggles.
   const setSizeAt = fitBody.search(/\bsetSize\s*\(/);
   const setPosAt = fitBody.search(/\bsetPosition\s*\(/);
   assert.ok(
-    setSizeAt !== -1 && setPosAt !== -1 && setSizeAt < setPosAt,
-    "resize precedes move; both setters present in applyWindowFit"
+    setSizeAt !== -1 && setPosAt !== -1,
+    "both setters present in applyWindowFit"
   );
-  const shiftBefore = fitBody.lastIndexOf("contentShift =", setSizeAt);
+  const shiftLandings = [
+    ...fitBody.matchAll(/contentShift\s*=\s*fit\.shift/g),
+  ].map((m) => m.index);
+  assert.equal(
+    shiftLandings.length,
+    2,
+    "one new-shift landing per direction branch (grow and shrink)"
+  );
+  const firstNative = Math.min(setSizeAt, setPosAt);
+  const lastNative = Math.max(
+    setSizeAt,
+    setPosAt,
+    ...fitBody.matchAll(/\bsetSize\s*\(/g).map((m) => m.index),
+    ...fitBody.matchAll(/\bsetPosition\s*\(/g).map((m) => m.index),
+  );
+  for (const at of shiftLandings) {
+    assert.ok(
+      at > firstNative && at < lastNative,
+      "new shift lands between the native calls (direction-dependent order)"
+    );
+  }
   assert.ok(
-    shiftBefore !== -1 && shiftBefore < setSizeAt,
-    "final clamp shift applied before the native pair"
+    /shift:\s*contentShift/.test(fitBody),
+    "fit reads the rendered position (pin + applied shift) — no drift"
   );
   assert.ok(
     !/contentShift\s*=\s*\{\s*x: contentShift\.x \+/.test(fitBody),

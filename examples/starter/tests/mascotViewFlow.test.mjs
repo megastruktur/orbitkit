@@ -82,6 +82,7 @@ const COLLAPSED = demoWindowFit({ ...BASE, state: "collapsed" }).window;
  */
 function makeHarness(rect, frames, overrides = {}) {
   const workArea = overrides.workArea ?? BASE.workArea;
+  const menuRadius = overrides.menuRadius ?? BASE.radius;
   const timers = [];
   let api;
   const shiftNow = () => api.state().contentShift;
@@ -144,7 +145,7 @@ function makeHarness(rect, frames, overrides = {}) {
     "setTimeout",
     "clearTimeout",
     `
-let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = 96,
+let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = ${menuRadius},
     menuItemSize = 44, MENU_PAD = 8, SETTLE_DELAY_MS = 500;
 let contentShift = { x: 0, y: 0 }, anchorRect = null, physSize = { width: 0, height: 0 };
 let bubbleAnchorEl, badgeAnchorEl;
@@ -211,6 +212,50 @@ test("animated close defers the collapse flip to the end of the wave", async () 
   assert.equal(h.rect.width, OPEN.width, "window unchanged while the wave plays");
   h.flushTimers();
   assert.equal(h.api.state().fitState, "collapsed", "flip lands after the wave");
+});
+
+test("right-edge clamped open: duplicate fit is a no-op and the mascot never moves", async () => {
+  // Review round 2 probe scenario: collapsed window flush with the bottom
+  // right corner of a 1920x1080 work area, shipped radius=150. The clamped
+  // open must not drift on the $effect's duplicate fit and the collapse must
+  // return the icon to the same corner spot — with the mascot fully inside
+  // the native window at every boundary.
+  const h = makeHarness(
+    { x: 1808, y: 976, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1920, height: 1080 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+  const screenOf = () => {
+    const s = h.api.state().contentShift;
+    return {
+      x: h.rect.x + (h.rect.width - 96) / 2 + s.x,
+      y: h.rect.y + h.rect.height - 96 + s.y,
+    };
+  };
+  const before = screenOf();
+  assert.deepEqual(before, { x: 1816, y: 984 });
+
+  await h.api.applyWindowFit("open");
+  assert.deepEqual(screenOf(), before, "clamped open keeps the mascot static");
+  const framesAfterFirst = h.frames.length;
+  assert.ok(framesAfterFirst > 0, "first open made native calls");
+
+  await h.api.applyWindowFit("open"); // the $effect's duplicate
+  assert.equal(
+    h.frames.length,
+    framesAfterFirst,
+    "duplicate open fit is a no-op (no native calls, blocking finding 2)",
+  );
+  assert.deepEqual(screenOf(), before, "duplicate fit does not drift");
+
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed");
+  assert.deepEqual(screenOf(), before, "collapse returns to the same corner spot");
+  for (const f of h.frames) {
+    assert.ok(f.fullyInside, `mascot clipped at ${f.phase}: ${JSON.stringify(f)}`);
+  }
 });
 
 test("drag close records the collapsed target during the drag; settle applies it", async () => {

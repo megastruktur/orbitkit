@@ -186,7 +186,10 @@ test("MascotView wires passthrough, fitContent and arc-anchor", () => {
   );
   assert.ok(view.includes("mascotMonitor"), "K9 mascot monitor used for work area");
   assert.ok(view.includes("anchorRect"), "arc-anchor rect comes from the fit");
-  assert.ok(view.includes("contentShift"), "clamp compensation applied to content");
+  assert.ok(
+    !view.includes("contentShift"),
+    "clamp-compensating content translate removed (proving round 3: clipped the arc at edges, drifted re-fits on async WMs)"
+  );
   assert.ok(
     !view.includes("clampFixedWindow"),
     "fixed-window clamp helper removed: settle re-fit subsumes it"
@@ -204,6 +207,10 @@ test("window-fit helper keeps the mascot screen-fixed when unclamped (MEGA-240 s
   assert.ok(
     !src.includes("clampFixedWindow"),
     "fixed-window clamp helper removed (state-driven fits subsume it)"
+  );
+  assert.ok(
+    !/shift\??:/.test(src) && !src.includes("fit.shift"),
+    "no content translate input/output in the pure fit (proving round 3)",
   );
   const fit = demoWindowFit(base);
   assert.equal(fit.window.x + fit.mascotLocal.x, 1060, "mascot screen x invariant");
@@ -262,45 +269,16 @@ test("MEGA-240: window setters flow through the single state-driven fit", () => 
     nativesIn(fitBody),
     "setSize/setPosition appear only in applyWindowFit"
   );
-  // Review round 2 strategy: the new clamp shift is applied BETWEEN the two
-  // native calls, ordered by direction (grow: setSize → shift → setPosition;
-  // shrink: setPosition → shift → setSize), so the mascot stays inside the
-  // native window at every boundary and keeps its screen position across
-  // clamped toggles.
-  const setSizeAt = fitBody.search(/\bsetSize\s*\(/);
-  const setPosAt = fitBody.search(/\bsetPosition\s*\(/);
+  // Proving round 3 strategy: NO content translate — the window clamps and
+  // the mascot rides (all menu discs stay inside the clamped window); native
+  // geometry reads are stabilized so re-fits never compute from torn state.
   assert.ok(
-    setSizeAt !== -1 && setPosAt !== -1,
-    "both setters present in applyWindowFit"
-  );
-  const shiftLandings = [
-    ...fitBody.matchAll(/contentShift\s*=\s*fit\.shift/g),
-  ].map((m) => m.index);
-  assert.equal(
-    shiftLandings.length,
-    2,
-    "one new-shift landing per direction branch (grow and shrink)"
-  );
-  const firstNative = Math.min(setSizeAt, setPosAt);
-  const lastNative = Math.max(
-    setSizeAt,
-    setPosAt,
-    ...fitBody.matchAll(/\bsetSize\s*\(/g).map((m) => m.index),
-    ...fitBody.matchAll(/\bsetPosition\s*\(/g).map((m) => m.index),
-  );
-  for (const at of shiftLandings) {
-    assert.ok(
-      at > firstNative && at < lastNative,
-      "new shift lands between the native calls (direction-dependent order)"
-    );
-  }
-  assert.ok(
-    /shift:\s*contentShift/.test(fitBody),
-    "fit reads the rendered position (pin + applied shift) — no drift"
+    !/contentShift\s*=/.test(fitBody) && !/fit\.shift/.test(fitBody),
+    "applyWindowFit applies no content translate"
   );
   assert.ok(
-    !/contentShift\s*=\s*\{\s*x: contentShift\.x \+/.test(fitBody),
-    "no intermediate compensation translate (cannot survive native bounds)"
+    fitBody.includes("readRect") && /samples\s*</.test(fitBody),
+    "geometry reads are sampled until stable (async WM tear guard)"
   );
   // The collapse shrink is wave-delayed: closeMenu defers through
   // scheduleCollapseFit (fitState flips after the closing wave), so the

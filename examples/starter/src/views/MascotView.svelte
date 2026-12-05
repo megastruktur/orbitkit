@@ -673,7 +673,7 @@
 
     <!-- demo-b2: speech bubble (menu "bubble" toggles), anchored above the
          mascot; badge (menu "badge +1") at the mascot's top-right. Both sit
-         inside .fit-shift so the clamp compensation applies. -->
+         inside .fit-shift (bottom-centre pin). -->
     {#if bubbleVisible}
       <div class="bubble-anchor" bind:this={bubbleAnchorEl}>
         <Bubble text={BUBBLE_TEXT} ttlMs={4000} onexpire={() => (bubbleVisible = false)} />
@@ -686,7 +686,7 @@
 
   <!-- K7 arc-anchor: RadialMenu translates its container by the arc origin in
        window coordinates, so the wrapper sits at the window origin. It is
-       OUTSIDE .fit-shift because fit.anchor already encodes the shift. -->
+       OUTSIDE .fit-shift; fit.anchor is the mascot's window-local pin. -->
   <div class="radial-anchor" bind:this={menuWrapEl}>
     <RadialMenu
       config={activeMenuConfig}
@@ -716,8 +716,7 @@
     -webkit-user-select: none;
   }
 
-  /* Bottom-centre pin point (see src/lib/windowFit.ts): 0x0 at (50%, 100%);
-     the translate is the clamp compensation only. */
+  /* Bottom-centre pin point (see src/lib/windowFit.ts): 0x0 at (50%, 100%). */
   .fit-shift {
     position: absolute;
     left: 50%;

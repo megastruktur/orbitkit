@@ -11,12 +11,12 @@
 //   must be recorded DURING the drag (only the native resize may defer to
 //   the post-drop settle) — previously the flip was gated on `isDragged`,
 //   so after drag + settle the window stayed at the open-menu size.
-// - Blocking finding 2: the resize/move pair must keep the mascot fully
-//   inside the native window at EVERY intermediate boundary. The strategy
-//   under test: apply the final clamp shift, then setSize, then setPosition.
-//   (Screen-stability across the resize is impossible — the final window
-//   barely exceeds the mascot — so the mascot repositions in the resize
-//   frame; a CSS translate cannot draw outside the window bounds.)
+// - Proving round 3: the clamp-compensating content translate clipped the
+//   menu arc at screen edges and drifted re-fits on async WMs (torn
+//   position/size reads). There is NO content translate any more: the fit
+//   clamps the whole window and the mascot rides with it (all discs stay
+//   inside), and the fit samples the native geometry until two consecutive
+//   reads agree so re-fits never compute from torn state.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -33,6 +33,8 @@ import { createDragGesture } from "../../../packages/orbitkit/src/dragGesture.ts
 // behaviour with a fixed stub delay instead.
 const getTotalAnimationDuration = () => 350;
 const DEFAULT_STAGGER = { openMs: 260, closeMs: 180, stepMs: 40 };
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(
@@ -52,6 +54,7 @@ const names = [
   "scheduleCollapseFit",
   "cancelSettle",
   "cancelCloseFit",
+  "sameRect",
 ];
 const functions = ast.statements
   .filter((s) => ts.isFunctionDeclaration(s) && names.includes(s.name?.text))
@@ -71,6 +74,7 @@ const BASE = {
   itemSize: 44,
   menuPad: 8,
 };
+const SETTLE_DELAY = 500;
 const OPEN = demoWindowFit({ ...BASE, state: "open" }).window;
 const COLLAPSED = demoWindowFit({ ...BASE, state: "collapsed" }).window;
 
@@ -83,19 +87,18 @@ const COLLAPSED = demoWindowFit({ ...BASE, state: "collapsed" }).window;
 function makeHarness(rect, frames, overrides = {}) {
   const workArea = overrides.workArea ?? BASE.workArea;
   const menuRadius = overrides.menuRadius ?? BASE.radius;
-  const timers = [];
   let api;
-  const shiftNow = () => api.state().contentShift;
+  /** Proving round 3 defect 1: async WM tear — innerSize keeps returning a
+   *  stale size for `reads` more reads while outerPosition is already fresh. */
+  let torn = null;
   const snapshot = (phase) => {
-    const s = shiftNow();
     const local = {
-      x: (rect.width - 96) / 2 + s.x,
-      y: rect.height - 96 + s.y,
+      x: (rect.width - 96) / 2,
+      y: rect.height - 96,
     };
     frames.push({
       phase,
       window: { ...rect },
-      shift: { ...s },
       local,
       fullyInside:
         local.x >= 0 &&
@@ -106,7 +109,10 @@ function makeHarness(rect, frames, overrides = {}) {
   };
   const win = {
     outerPosition: async () => ({ x: rect.x, y: rect.y }),
-    innerSize: async () => ({ width: rect.width, height: rect.height }),
+    innerSize: async () => {
+      if (torn && torn.reads-- > 0) return torn.size;
+      return { width: rect.width, height: rect.height };
+    },
     scaleFactor: async () => 1,
     outerSize: async () => ({ width: rect.width, height: rect.height }),
     setSize: async (s) => {
@@ -147,7 +153,7 @@ function makeHarness(rect, frames, overrides = {}) {
     `
 let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = ${menuRadius},
     menuItemSize = 44, MENU_PAD = 8, SETTLE_DELAY_MS = 500;
-let contentShift = { x: 0, y: 0 }, anchorRect = null, physSize = { width: 0, height: 0 };
+let anchorRect = null, physSize = { width: 0, height: 0 }, lastApplied = null;
 let bubbleAnchorEl, badgeAnchorEl;
 let fitChain = Promise.resolve(), settleTimer = null, closeFitTimer = null;
 let fitState = "open", menuOpen = true;
@@ -166,7 +172,7 @@ let gesture = createDragGesture({
 ${compiled}
 return {
   applyWindowFit, scheduleReClamp, closeMenu, scheduleCollapseFit, gesture,
-  state: () => ({ menuOpen, fitState, contentShift, anchorRect }),
+  state: () => ({ menuOpen, fitState, anchorRect }),
   done: () => fitChain,
   setMenuOpen: (v) => { menuOpen = v; },
   setFitState: (v) => { fitState = v; },
@@ -181,18 +187,15 @@ return {
     Position,
     DEFAULT_STAGGER,
     getTotalAnimationDuration,
-    (fn) => {
-      timers.push(fn);
-      return timers.length;
-    },
-    () => {},
+    setTimeout,
+    clearTimeout,
   );
   return {
     api,
     rect,
     frames,
-    flushTimers: () => {
-      for (const fn of timers.splice(0)) fn();
+    setTear(size, reads) {
+      torn = { size, reads };
     },
   };
 }
@@ -210,16 +213,15 @@ test("animated close defers the collapse flip to the end of the wave", async () 
     "shrink waits for the closing wave (discs must not clip)",
   );
   assert.equal(h.rect.width, OPEN.width, "window unchanged while the wave plays");
-  h.flushTimers();
+  await sleep(420); // stubbed wave delay is 350ms
   assert.equal(h.api.state().fitState, "collapsed", "flip lands after the wave");
 });
 
-test("right-edge clamped open: duplicate fit is a no-op and the mascot never moves", async () => {
-  // Review round 2 probe scenario: collapsed window flush with the bottom
-  // right corner of a 1920x1080 work area, shipped radius=150. The clamped
-  // open must not drift on the $effect's duplicate fit and the collapse must
-  // return the icon to the same corner spot — with the mascot fully inside
-  // the native window at every boundary.
+test("right-edge open: whole window clamps, all discs fit, re-fits stationary", async () => {
+  // Proving round 3, defect 2: the removed clamp translate pushed the arc
+  // centre past the window edge and clipped 3 of 9 discs. The ride model
+  // clamps the WHOLE window: the mascot yields with it, the arc stays
+  // centred inside, and the duplicate/effect re-fit is a true no-op.
   const h = makeHarness(
     { x: 1808, y: 976, width: 112, height: 104 },
     [],
@@ -227,18 +229,22 @@ test("right-edge clamped open: duplicate fit is a no-op and the mascot never mov
   );
   h.api.setMenuOpen(false);
   h.api.setFitState("collapsed");
-  const screenOf = () => {
-    const s = h.api.state().contentShift;
-    return {
-      x: h.rect.x + (h.rect.width - 96) / 2 + s.x,
-      y: h.rect.y + h.rect.height - 96 + s.y,
-    };
-  };
-  const before = screenOf();
+  const mascotScreen = () => ({
+    x: h.rect.x + (h.rect.width - 96) / 2,
+    y: h.rect.y + h.rect.height - 96,
+  });
+  const before = mascotScreen();
   assert.deepEqual(before, { x: 1816, y: 984 });
 
   await h.api.applyWindowFit("open");
-  assert.deepEqual(screenOf(), before, "clamped open keeps the mascot static");
+  const ridden = mascotScreen();
+  assert.ok(ridden.x < before.x, "mascot rides left with the clamped window");
+  assert.ok(ridden.x >= 0 && ridden.x + 96 <= 1920, "ridden mascot on screen");
+  // The arc reach stays inside the open window — no discs clipped.
+  const cx = ridden.x + 48;
+  const reach = 150 + 44 / 2;
+  assert.ok(cx - reach >= h.rect.x && cx + reach <= h.rect.x + h.rect.width,
+    "menu arc fully inside the clamped open window");
   const framesAfterFirst = h.frames.length;
   assert.ok(framesAfterFirst > 0, "first open made native calls");
 
@@ -246,16 +252,74 @@ test("right-edge clamped open: duplicate fit is a no-op and the mascot never mov
   assert.equal(
     h.frames.length,
     framesAfterFirst,
-    "duplicate open fit is a no-op (no native calls, blocking finding 2)",
+    "duplicate open fit is a no-op (no native calls)",
   );
-  assert.deepEqual(screenOf(), before, "duplicate fit does not drift");
+  assert.deepEqual(mascotScreen(), ridden, "duplicate fit does not drift");
 
   h.api.setFitState("collapsed");
   await h.api.applyWindowFit("collapsed");
-  assert.deepEqual(screenOf(), before, "collapse returns to the same corner spot");
+  assert.deepEqual(
+    mascotScreen(),
+    ridden,
+    "collapse keeps the mascot at the yielded spot (no drift)",
+  );
+  assert.ok(h.rect.x >= 0 && h.rect.x + h.rect.width <= 1920,
+    "collapsed window back inside the work area");
   for (const f of h.frames) {
     assert.ok(f.fullyInside, `mascot clipped at ${f.phase}: ${JSON.stringify(f)}`);
   }
+});
+
+test("torn X11 reads (fresh position, stale size) never reach the fit math", async () => {
+  // Proving round 3, defect 1: the duplicate open fit read the NEW position
+  // (920,512) with the OLD size (112x104), computed a torn ideal and
+  // teleported the window to (896,328), re-collapsing the mascot at
+  // (1020,512) — 124px left of where the user had it. The sampler must
+  // converge against the last applied rect before fitting.
+  const h = makeHarness(
+    { x: 1144, y: 696, width: 112, height: 104 },
+    [],
+    { workArea: { x: 0, y: 0, width: 1280, height: 800 }, menuRadius: 150 },
+  );
+  h.api.setMenuOpen(false);
+  h.api.setFitState("collapsed");
+
+  await h.api.applyWindowFit("open");
+  const expected = demoWindowFit({
+    window: { x: 1144, y: 696, width: 112, height: 104 },
+    workArea: { x: 0, y: 0, width: 1280, height: 800 },
+    mascot: 96,
+    headGap: 12,
+    radius: 150,
+    itemSize: 44,
+    menuPad: 8,
+    state: "open",
+  });
+  assert.deepEqual({ ...h.rect }, expected.window, "open fits the clamped union");
+  assert.equal(h.rect.x, 920);
+
+  // The $effect's duplicate fit now reads TORN geometry: position already
+  // (920,512), size still the stale 112x104 for the first two samples.
+  h.setTear({ width: 112, height: 104 }, 2);
+  await h.api.applyWindowFit("open");
+  assert.deepEqual(
+    { ...h.rect },
+    expected.window,
+    "no teleport: the sampler converged to the applied rect before fitting",
+  );
+
+  // And the collapse keeps the mascot where the user opened it.
+  h.api.setFitState("collapsed");
+  await h.api.applyWindowFit("collapsed");
+  const mScreen = {
+    x: h.rect.x + (h.rect.width - 96) / 2,
+    y: h.rect.y + h.rect.height - 96,
+  };
+  const openScreen = {
+    x: expected.window.x + expected.mascotLocal.x,
+    y: expected.window.y + expected.mascotLocal.y,
+  };
+  assert.deepEqual(mScreen, openScreen, "no drift after the torn re-fit");
 });
 
 test("drag close records the collapsed target during the drag; settle applies it", async () => {
@@ -283,7 +347,7 @@ test("drag close records the collapsed target during the drag; settle applies it
   // Native drag termination clears the gesture's dragged flag (real flow).
   h.api.gesture.onclick({ preventDefault() {} });
   h.api.scheduleReClamp();
-  h.flushTimers();
+  await sleep(SETTLE_DELAY + 200); // settle fires on the real clock
   await h.api.done();
 
   assert.equal(h.api.state().fitState, "collapsed");
@@ -306,7 +370,6 @@ test("collapse: mascot fully inside at every native boundary", async () => {
   }
   const expected = demoWindowFit({ ...BASE, window: { ...OPEN }, state: "collapsed" });
   assert.deepEqual({ ...h.rect }, expected.window);
-  assert.deepEqual(h.api.state().contentShift, expected.shift);
 });
 
 test("grow: mascot fully inside at every native boundary", async () => {

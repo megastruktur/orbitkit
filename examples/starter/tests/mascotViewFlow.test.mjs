@@ -643,7 +643,6 @@ test("external move accepted during an in-flight fit is not clobbered (round-8 r
   assert.equal(h.api.geom().pendingPos, null, "open move ACKed");
   assert.equal(h.api.geom().pendingSize, null, "open resize ACKed");
 
-  // Settle reconcile: the fit recomputes from the external spot — no-op.
   // Settle reconcile: the view is in the collapsed state, so the reconcile
   // re-fit collapses the window AT THE MOVED SPOT (mascot stays there).
   h.api.scheduleReClamp();

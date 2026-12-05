@@ -100,11 +100,8 @@
    *  NOT flipped synchronously with `menuOpen`: on close it stays "open" until
    *  the closing wave has finished so the flying discs never clip. */
   let fitState: "open" | "collapsed" = $state("collapsed");
-  /** K7 arc-anchor: mascot bounds in window coordinates (post-fit). */
+  /** K7 arc-anchor: mascot bounds in window coordinates. */
   let anchorRect = $state<AnchorRect | null>(null);
-  /** Work-area-clamp compensation translate (logical px); zero unless the
-   *  work area forces the window off its ideal position. */
-  let contentShift = $state<{ x: number; y: number }>({ x: 0, y: 0 });
 
   let menuWrapEl: HTMLElement | undefined = $state();
   let mascotEl: HTMLElement | undefined = $state();
@@ -116,6 +113,9 @@
   let fitChain: Promise<void> = Promise.resolve();
   /** Pending post-close-wave collapse fit (see closeMenu). */
   let closeFitTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Logical rect this view last applied natively; the geometry sampler
+   *  converges against it so async-WM tears never reach the fit math. */
+  let lastApplied: Rect | null = null;
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -133,35 +133,60 @@
     }
   }
 
+  function sameRect(a: Rect, b: Rect): boolean {
+    return (
+      a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+    );
+  }
+
   /**
    * MEGA-240: sizes and positions the window to the CURRENT content state
    * ("open" menu-arc union / "collapsed" mascot + visible bubble/badge),
-   * keeping the mascot's screen position identical (work-area clamp aside —
-   * compensated by `shift`). The two native calls (`setSize` + `setPosition`)
-   * are separated by a compensating content translate so every intermediate
-   * frame renders the content at its current screen position — the swap
-   * cannot blink the pinned mascot (the reason the original Design B froze
-   * the window). Idempotent: a fit that would not change the window makes no
-   * native calls.
+   * keeping the mascot's screen position identical unless the work-area
+   * clamp moves it (the mascot then rides with the window and yields to the
+   * edge like any OS window — no content translate; proving round 3 showed
+   * a compensating translate both clips the menu arc at screen edges and
+   * drifts re-fits). Idempotent: a fit that would not change the window
+   * makes no native calls.
    */
   async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
     if (!fitContentEnabled) return;
     if (gesture.isDragged) return; // the post-drop settle re-fits
     const win = getCurrentWindow();
     try {
-      const [pos, inner, scale, monitor] = await Promise.all([
-        win.outerPosition(),
-        win.innerSize(),
-        win.scaleFactor(),
-        mascotMonitor(),
-      ]);
-      const wa = monitor.workArea;
-      const cur = {
-        x: pos.x / scale,
-        y: pos.y / scale,
-        width: inner.width / scale,
-        height: inner.height / scale,
+      const readRect = async () => {
+        const [pos, inner, scale] = await Promise.all([
+          win.outerPosition(),
+          win.innerSize(),
+          win.scaleFactor(),
+        ]);
+        return {
+          x: pos.x / scale,
+          y: pos.y / scale,
+          width: inner.width / scale,
+          height: inner.height / scale,
+        };
       };
+      // X11/GTK (and macOS to a lesser degree) propagate move/resize
+      // asynchronously: a fit that runs right after another one — toggleMenu
+      // awaits its fit, then flips `fitState`, which re-fits through the
+      // effect — can read the NEW position with the OLD size (or vice
+      // versa) and compute from torn geometry, teleporting the window
+      // (proving round 3, defect 1). Sample until the read converges to what
+      // this fit last applied, or to two consecutive equal reads (an external
+      // move settled), bounded.
+      let cur = await readRect();
+      let stable = 0;
+      for (let samples = 0; samples < 10; samples += 1) {
+        if (lastApplied && sameRect(cur, lastApplied)) break;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        const next = await readRect();
+        stable = sameRect(next, cur) ? stable + 1 : 0;
+        cur = next;
+        if (stable >= 2) break;
+      }
+      const [scale, monitor] = await Promise.all([win.scaleFactor(), mascotMonitor()]);
+      const wa = monitor.workArea;
       const fit = demoWindowFit({
         window: cur,
         workArea: {
@@ -177,53 +202,21 @@
         menuPad: MENU_PAD,
         state,
         extraRects: contentRects(),
-        // The rendered mascot position includes the applied clamp translate;
-        // ignoring it makes a clamped re-fit drift (review round 2).
-        shift: contentShift,
       });
-      const unchanged =
-        fit.window.x === cur.x &&
-        fit.window.y === cur.y &&
-        fit.window.width === cur.width &&
-        fit.window.height === cur.height &&
-        fit.shift.x === contentShift.x &&
-        fit.shift.y === contentShift.y;
-      // AnchorRect in the fitted window coords (post-shift); the RadialMenu
-      // reads it reactively when it mounts.
+      const unchanged = sameRect(fit.window, cur);
+      // AnchorRect in the fitted window coords; the RadialMenu reads it
+      // reactively when it mounts.
       anchorRect = fit.anchor;
       if (!unchanged) {
-        // MEGA-240 review round 2 (native boundary safety): the new clamp
-        // shift is applied BETWEEN the two native calls, ordered by
-        // direction, so at every boundary the mascot is inside the native
-        // window:
-        // - Grow (setSize first): the enlarged window still contains the
-        //   mascot at its old local spot — growing the window by Δ moves the
-        //   pin and the opposite margin by Δ/2 each, so containment of
-        //   pin+oldShift carries over. Landing the new shift and then moving
-        //   ends at the final state.
-        // - Shrink (setPosition first): the old window keeps containing the
-        //   mascot at its old local spot after the move (same geometry);
-        //   landing the new shift and then shrinking ends at the final
-        //   state. The old window's larger pin slack covers the new (smaller)
-        //   fit's bounded clamp shift.
-        // Screen-stability across the SHRINK is mathematically impossible
-        // (the final window barely exceeds the mascot), so the mascot
-        // repositions in the resize frame instead of being clipped — a CSS
-        // translate cannot draw outside the window bounds. Verified
-        // per-boundary by tests/mascotViewFlow.test.mjs (including the
-        // right-edge clamped open -> duplicate open -> collapse sequence).
-        const grow =
-          fit.window.width >= cur.width && fit.window.height >= cur.height;
-        if (grow) {
-          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-          contentShift = fit.shift;
-          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
-        } else {
-          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
-          contentShift = fit.shift;
-          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-        }
+        // Two native calls; either order keeps the mascot fully inside at
+        // the intermediate boundary: growing around the pin enlarges the
+        // window that already contains it; shrinking after the move keeps
+        // the old (larger) window around the moved pin. The mascot rides —
+        // there is no content translate to clip or drift.
+        await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+        await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
       }
+      lastApplied = { ...fit.window };
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };
     } catch (err: unknown) {
@@ -250,8 +243,8 @@
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       rects.push({
-        x: r.x - contentShift.x,
-        y: r.y - contentShift.y,
+        x: r.x,
+        y: r.y,
         width: r.width,
         height: r.height,
       });
@@ -635,12 +628,8 @@
 
 <div class="mascot-window-root" data-testid="mascot-window">
   <!-- Bottom-centre pin point: the mascot's window-local position is a pure
-       function of the window size (never re-centred on resize). The translate
-       carries only the work-area clamp compensation. -->
-  <div
-    class="fit-shift"
-    style:transform={`translate(${contentShift.x}px, ${contentShift.y}px)`}
-  >
+       function of the window size (never re-centred on resize). -->
+  <div class="fit-shift">
     <div class="mascot-center-anchor">
       <!-- Click mascot toggles menu -->
       <div

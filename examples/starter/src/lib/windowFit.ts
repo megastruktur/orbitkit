@@ -18,25 +18,24 @@
  *   window barely exceeds the mascot, so screen-stability across a shrink is
  *   mathematically impossible. The view (MascotView `applyWindowFit`)
  *   therefore guarantees the achievable property — the mascot is FULLY
- *   INSIDE the native window at every native-call boundary — by ordering the
- *   calls per direction (grow: setSize → shift → setPosition; shrink:
- *   setPosition → shift → setSize) and landing the new clamp shift between
- *   them; the mascot repositions within the window during the resize frame
- *   instead of ever being clipped. This module stays pure math and
- *   per-state; the transition strategy lives in the view.
+ *   INSIDE the native window at every native-call boundary. Proving round 3
+ *   additionally showed that a clamp-compensating content translate both
+ *   clips the menu arc at screen edges (the shifted arc outgrows the window)
+ *   and drifts re-fits on async window managers (torn position/size reads);
+ *   there is NO content translate: the window is clamped into the work area
+ *   and the mascot rides with it — the accepted OS-window edge behaviour.
+ *   Reads that may still be propagating are stabilized by the caller
+ *   (sample until two consecutive reads agree) so re-fits never compute from
+ *   torn geometry. This module stays pure math and per-state; the transition
+ *   strategy lives in the view.
  * - The mascot is pinned bottom-centre inside the window by CSS
  *   (`.fit-shift` at left:50%/bottom:0), so its window-local position is a
  *   pure function of the window size — identical in both states.
  * - Each fit chooses the window rect so the mascot's SCREEN position is
- *   identical before and after it. Only a work-area clamp may move the
- *   window away from the ideal position; the clamp delta is compensated by a
- *   content translate (`shift`) — EXCEPT downward: the mascot is
- *   bottom-pinned at the window's bottom edge (padding grows above+sides
- *   only), so a positive y compensation would push it PAST that edge and
- *   clip it. The y compensation is therefore capped at the mascot's bottom
- *   edge; when the cap binds (window clamped up against the work-area
- *   bottom, e.g. by a taskbar), the mascot moves UP with the window — it
- *   yields to the work-area edge like any OS window, never cut.
+ *   identical before and after it; a work-area clamp may then move the
+ *   window (the mascot rides along and yields to the edge like any OS
+ *   window, never cut — the window bottom is the mascot's bottom by the
+ *   pin construction).
  *
  * All coordinates are LOGICAL px. Angles/geometry follow K7 arc-anchor: the
  * arc centre sits `headGap` px above the mascot's top edge, centred.
@@ -77,32 +76,20 @@ export interface DemoFitInput {
   state?: "open" | "collapsed";
   /**
    * Additional VISIBLE content rects (speech bubble, badge) in CURRENT
-   * window-local logical coords, already stripped of any `shift` translate
-   * the caller applies. Included in the union for both states so transient
-   * content is never clipped by the state-sized window.
+   * window-local logical coords. Included in the union for both states so
+   * transient content is never clipped by the state-sized window. Must not
+   * extend below the mascot's bottom line (the CSS pin cannot show it).
    */
   extraRects?: readonly Rect[];
-  /**
-   * Content translate CURRENTLY applied by the caller (MascotView's
-   * `contentShift`). The rendered mascot screen position is
-   * window + pin + shift, so a follow-up fit must read it — computing from
-   * the bare pin makes a clamped fit drift by the shift (review round 2,
-   * blocking finding 2). Default {x:0,y:0}.
-   */
-  shift?: Point;
 }
 
 export interface DemoFitResult {
   /** Window rect (logical screen coords) covering the requested state union. */
   window: Rect;
-  /** Content compensation translate (logical px); zero unless clamped. The
-   * y component is capped so the bottom-pinned mascot never passes the
-   * window's bottom edge (when the cap binds, the mascot moves with the
-   * window instead of being clipped). */
-  shift: Point;
-  /** Mascot bounds in the fitted window coords (post-shift). */
+  /** Mascot bounds in the fitted window coords — the CSS pin itself
+   * ((width − mascot) / 2, height − mascot); kept for the RadialMenu anchor. */
   anchor: Rect;
-  /** Mascot top-left in the fitted window (post-shift). */
+  /** Mascot top-left in the fitted window (== the CSS pin). */
   mascotLocal: Point;
 }
 
@@ -117,14 +104,14 @@ function clampRange(pos: number, size: number, areaPos: number, areaSize: number
 /**
  * Computes the window rect that fits the requested content-state union
  * (`"open"` menu arc, or `"collapsed"` mascot-only plus any `extraRects`),
- * keeping the mascot's screen position identical to its position inside
- * `input.window` (the CSS bottom-centre pin derives that from the current
- * window rect). Pure per-call: the caller applies the result whenever the
- * content state changes; `anchor`/`shift` describe the RETURNED rect and are
- * valid until the next fit. A work-area clamp is compensated by `shift` so
- * the mascot still stays put — except that the downward (y) compensation is
- * capped at the window's bottom edge: the bottom-pinned mascot is never
- * clipped; near work-area edges it moves up with the window.
+ * keeping the mascot's screen position identical to its rendered position
+ * inside `input.window` (pin + rendered layout — the caller guarantees the
+ * read is not torn; see MascotView's stabilization). Pure per-call: the
+ * caller applies the result whenever the content state changes;
+ * `anchor`/`mascotLocal` describe the RETURNED rect and are valid until the
+ * next fit. A work-area clamp moves the window (and the mascot with it —
+ * it yields to the edge like any OS window, never cut; the window bottom is
+ * the mascot's bottom by the pin construction, so no clamp delta can clip).
  */
 export function demoWindowFit(input: DemoFitInput): DemoFitResult {
   const m = input.mascot;
@@ -133,14 +120,11 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
     x: (input.window.width - m) / 2,
     y: input.window.height - m,
   };
-  // Mascot top-left in logical screen coords, right now — RENDERED
-  // position: the pin plus the content translate the caller has applied.
-  // A clamped previous fit compensates its window move with `shift`, so the
-  // bare pin would misread the position and drift on every re-fit.
-  const applied = input.shift ?? { x: 0, y: 0 };
+  // Mascot top-left in logical screen coords, right now (rendered position:
+  // the caller keeps layout and window in sync — no content translate).
   const g: Point = {
-    x: input.window.x + mascotLocalNow.x + applied.x,
-    y: input.window.y + mascotLocalNow.y + applied.y,
+    x: input.window.x + mascotLocalNow.x,
+    y: input.window.y + mascotLocalNow.y,
   };
 
   // Content union bounds relative to the mascot's CURRENT top-left. The
@@ -198,25 +182,16 @@ export function demoWindowFit(input: DemoFitInput): DemoFitResult {
 
   // Ideal window position keeps the mascot's screen position exactly.
   const ideal: Point = { x: g.x - pinLocal.x, y: g.y - pinLocal.y };
-  // Clamp into the work area (size preserved). The x clamp delta is
-  // compensated by the content shift so the mascot still stays put. The y
-  // compensation is capped at 0: the mascot's bottom sits exactly at the
-  // window's bottom edge (pin-local slack is zero), so a positive y
-  // compensation would clip the feet — when the cap binds (window clamped
-  // up against the work-area bottom, e.g. by a taskbar), the mascot moves
-  // UP with the window and yields to the edge like any OS window, never cut.
+  // Clamp into the work area (size preserved). There is NO content
+  // translate: the mascot rides with the window and yields to the work-area
+  // edge like any OS window. It can never be clipped by the clamp — the
+  // window bottom is the mascot's bottom by the pin construction, and the
+  // pin keeps it inside the window horizontally by containment.
   const cx = clampRange(ideal.x, width, input.workArea.x, input.workArea.width);
   const cy = clampRange(ideal.y, height, input.workArea.y, input.workArea.height);
-  const shift: Point = {
-    x: ideal.x - cx,
-    y: Math.min(ideal.y - cy, 0),
-  };
-
-  const mascotLocal: Point = { x: pinLocal.x + shift.x, y: pinLocal.y + shift.y };
   return {
     window: { x: cx, y: cy, width, height },
-    shift,
-    anchor: { x: mascotLocal.x, y: mascotLocal.y, width: m, height: m },
-    mascotLocal,
+    anchor: { x: pinLocal.x, y: pinLocal.y, width: m, height: m },
+    mascotLocal: { ...pinLocal },
   };
 }

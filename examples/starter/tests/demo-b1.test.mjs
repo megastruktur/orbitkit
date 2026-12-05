@@ -195,10 +195,10 @@ test("MascotView wires passthrough, fitContent and arc-anchor", () => {
   assert.ok(!/\.mascot-clickable[^}]*scale\(/.test(view), "mascot is never CSS-scaled");
 });
 
-test("window-fit helper keeps the mascot screen-fixed (MEGA-240 state-sized window)", () => {
+test("window-fit helper keeps the mascot screen-fixed when unclamped (MEGA-240 state-sized window)", () => {
   // Mirrors the dedicated windowFit.test.mjs invariants with a compact case:
-  // reviewer repro from c1fff75 (296x296 overlay at 960x480): a fit must not
-  // move the planet and must produce zero shift when unclamped.
+  // reviewer repro from c1fff75 (296x296 overlay at 960x480): an unclamped
+  // fit must not move the planet; a clamped one yields with the window.
   const src = readFileSync(join(root, "src/lib/windowFit.ts"), "utf8");
   assert.ok(src.includes("export function demoWindowFit"), "helper exported");
   assert.ok(
@@ -206,17 +206,20 @@ test("window-fit helper keeps the mascot screen-fixed (MEGA-240 state-sized wind
     "fixed-window clamp helper removed (state-driven fits subsume it)"
   );
   const fit = demoWindowFit(base);
-  assert.deepEqual(fit.shift, { x: 0, y: 0 }, "no compensation without a clamp");
   assert.equal(fit.window.x + fit.mascotLocal.x, 1060, "mascot screen x invariant");
   assert.equal(fit.window.y + fit.mascotLocal.y, 680, "mascot screen y invariant (feet stay put)");
   // Same rect again from the fitted window (no drift across boot).
   const again = demoWindowFit({ ...base, window: fit.window });
   assert.deepEqual(again.window, fit.window);
-  // A clamped boot fit shifts content by ideal - clamped, never by the
-  // old-position delta; the mascot screen position stays invariant.
+  // A clamped boot fit moves the window; the mascot rides and stays inside
+  // the work area (never clipped).
   const tight = { ...base, workArea: { x: 0, y: 0, width: 1100, height: 800 } };
   const clamped = demoWindowFit(tight);
-  assert.equal(clamped.window.x + clamped.mascotLocal.x, 1060);
+  assert.equal(
+    clamped.window.x + clamped.mascotLocal.x + base.mascot <= 1100,
+    true,
+    "ridden mascot inside the clamped work area",
+  );
 });
 
 const base = {

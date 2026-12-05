@@ -88,9 +88,7 @@ function makeHarness(rect, frames, overrides = {}) {
   const workArea = overrides.workArea ?? BASE.workArea;
   const menuRadius = overrides.menuRadius ?? BASE.radius;
   let api;
-  /** Proving round 3 defect 1: async WM tear — innerSize keeps returning a
-   *  stale size for `reads` more reads while outerPosition is already fresh. */
-  let torn = null;
+  const reads = { position: 0, size: 0, poison: false };
   const snapshot = (phase) => {
     const local = {
       x: (rect.width - 96) / 2,
@@ -108,9 +106,14 @@ function makeHarness(rect, frames, overrides = {}) {
     });
   };
   const win = {
-    outerPosition: async () => ({ x: rect.x, y: rect.y }),
+    outerPosition: async () => {
+      reads.position += 1;
+      if (reads.poison) throw new Error("poisoned read: fits must not read the OS");
+      return { x: rect.x, y: rect.y };
+    },
     innerSize: async () => {
-      if (torn && torn.reads-- > 0) return torn.size;
+      reads.size += 1;
+      if (reads.poison) throw new Error("poisoned read: fits must not read the OS");
       return { width: rect.width, height: rect.height };
     },
     scaleFactor: async () => 1,
@@ -153,7 +156,7 @@ function makeHarness(rect, frames, overrides = {}) {
     `
 let fitContentEnabled = true, mascotSize = 96, headGap = 12, menuRadius = ${menuRadius},
     menuItemSize = 44, MENU_PAD = 8, SETTLE_DELAY_MS = 500;
-let anchorRect = null, physSize = { width: 0, height: 0 }, lastApplied = null;
+let anchorRect = null, physSize = { width: 0, height: 0 }, fitRectPhys = null;
 let bubbleAnchorEl, badgeAnchorEl;
 let fitChain = Promise.resolve(), settleTimer = null, closeFitTimer = null;
 let fitState = "open", menuOpen = true;
@@ -190,14 +193,7 @@ return {
     setTimeout,
     clearTimeout,
   );
-  return {
-    api,
-    rect,
-    frames,
-    setTear(size, reads) {
-      torn = { size, reads };
-    },
-  };
+  return { api, rect, frames, reads };
 }
 
 test("animated close defers the collapse flip to the end of the wave", async () => {
@@ -270,12 +266,12 @@ test("right-edge open: whole window clamps, all discs fit, re-fits stationary", 
   }
 });
 
-test("torn X11 reads (fresh position, stale size) never reach the fit math", async () => {
-  // Proving round 3, defect 1: the duplicate open fit read the NEW position
-  // (920,512) with the OLD size (112x104), computed a torn ideal and
-  // teleported the window to (896,328), re-collapsing the mascot at
-  // (1020,512) — 124px left of where the user had it. The sampler must
-  // converge against the last applied rect before fitting.
+test("fits never re-read the OS after boot: WM tears cannot reach the fit math", async () => {
+  // Proving round 4: the round-3 sampler still teleported when the stale
+  // window outlasted two samples. The fit now computes from the view's own
+  // fitRectPhys state and never re-reads the OS after the boot sample —
+  // tears are structurally impossible on the toggle path. Assert by
+  // poisoning the reads after boot: any OS read in a later fit throws.
   const h = makeHarness(
     { x: 1144, y: 696, width: 112, height: 104 },
     [],
@@ -297,18 +293,19 @@ test("torn X11 reads (fresh position, stale size) never reach the fit math", asy
   });
   assert.deepEqual({ ...h.rect }, expected.window, "open fits the clamped union");
   assert.equal(h.rect.x, 920);
+  const readsAfterBoot = { position: h.reads.position, size: h.reads.size };
+  assert.ok(readsAfterBoot.size >= 1, "boot sampled the OS once");
 
-  // The $effect's duplicate fit now reads TORN geometry: position already
-  // (920,512), size still the stale 112x104 for the first two samples.
-  h.setTear({ width: 112, height: 104 }, 2);
-  await h.api.applyWindowFit("open");
+  // Any later read would throw — the fits must not touch the OS at all.
+  h.reads.poison = true;
+  await h.api.applyWindowFit("open"); // the $effect's duplicate
+  assert.deepEqual({ ...h.rect }, expected.window, "duplicate open: no teleport");
   assert.deepEqual(
-    { ...h.rect },
-    expected.window,
-    "no teleport: the sampler converged to the applied rect before fitting",
+    { position: h.reads.position, size: h.reads.size },
+    readsAfterBoot,
+    "no OS reads after boot (tears structurally impossible)",
   );
 
-  // And the collapse keeps the mascot where the user opened it.
   h.api.setFitState("collapsed");
   await h.api.applyWindowFit("collapsed");
   const mScreen = {
@@ -319,7 +316,12 @@ test("torn X11 reads (fresh position, stale size) never reach the fit math", asy
     x: expected.window.x + expected.mascotLocal.x,
     y: expected.window.y + expected.mascotLocal.y,
   };
-  assert.deepEqual(mScreen, openScreen, "no drift after the torn re-fit");
+  assert.deepEqual(mScreen, openScreen, "collapse keeps the mascot where opened");
+  assert.deepEqual(
+    { position: h.reads.position, size: h.reads.size },
+    readsAfterBoot,
+    "still no OS reads",
+  );
 });
 
 test("drag close records the collapsed target during the drag; settle applies it", async () => {

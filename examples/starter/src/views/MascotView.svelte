@@ -133,6 +133,13 @@
   let pendingPos: Point | null = null;
   let pendingSize: { w: number; h: number } | null = null;
   let pendingAt = 0;
+  /** The origin/size applied by the PREVIOUS own operation — payloads
+   *  matching them are stale echoes, not external moves. */
+  let prevPos: Point | null = null;
+  let prevSize: { w: number; h: number } | null = null;
+  /** An external move that raced an unconfirmed own operation; applied as
+   *  soon as the correlation resolves (never lost). */
+  let deferredMove: Point | null = null;
   /** An own move/resize unconfirmed for this long is considered lost. */
   const PENDING_RECONCILE_MS = 2000;
   /** Sub-pixel tolerance for logical↔physical conversions. */
@@ -160,12 +167,29 @@
     );
   }
 
+  /** Places the tracked mascot at the screen position implied by a window
+   *  origin and the CURRENT tracked window size (the mascot rides). */
+  function rideTo(origin: Point): void {
+    if (winSizeLogical === null || mascotScreenLogical === null) return;
+    const pin = {
+      x: (winSizeLogical.w - mascotSize) / 2,
+      y: winSizeLogical.h - mascotSize,
+    };
+    mascotScreenLogical = { x: origin.x + pin.x, y: origin.y + pin.y };
+    scheduleReClamp();
+  }
+
   /**
-   * onMoved handler (physical payload). Confirms a pending own move, or —
-   * when nothing is pending — accepts the move as external: the icon rides
-   * with the window (position re-derived from the payload and the current
-   * pin). Stale echoes of a previous operation are ignored while our own
-   * move is unconfirmed.
+   * onMoved handler (physical payload). Correlates against our pending
+   * applies: a payload matching the pending position confirms it (early
+   * ACKs included — the pending is registered BEFORE the native calls); a
+   * payload matching the PREVIOUS applied origin is a stale echo of that
+   * operation and is ignored; anything else while an own operation is
+   * unconfirmed is an external move racing us — it is saved as the deferred
+   * external move (never lost) and applied as soon as the correlation
+   * resolves. With nothing pending the move is external: the mascot rides.
+   * An own operation unconfirmed for PENDING_RECONCILE_MS is considered
+   * lost (checked on every event entry and at fit entry).
    */
   async function handleMascotWindowMoved(payload: { x: number; y: number }): Promise<void> {
     if (!fitContentEnabled) return;
@@ -173,32 +197,56 @@
     const scale = await getCurrentWindow().scaleFactor();
     const x = payload.x / scale;
     const y = payload.y / scale;
-    if (pendingPos) {
-      if (
-        Math.abs(pendingPos.x - x) <= PX_EPSILON &&
-        Math.abs(pendingPos.y - y) <= PX_EPSILON
-      ) {
-        pendingPos = null; // own move confirmed
+    const matches = (p: Point) =>
+      Math.abs(p.x - x) <= PX_EPSILON && Math.abs(p.y - y) <= PX_EPSILON;
+    if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+      // Own operation unconfirmed for too long: treat as lost and reopen
+      // external reconciliation, applying any deferred external move.
+      pendingPos = null;
+      pendingSize = null;
+      if (deferredMove) {
+        rideTo(deferredMove);
+        deferredMove = null;
       }
-      // Unconfirmed own move: this payload is either its delayed echo or an
-      // external race — do not roll the tracked position back. The
-      // PENDING_RECONCILE_MS timeout re-opens external reconciliation.
+    }
+    if (pendingPos) {
+      if (matches(pendingPos)) {
+        pendingPos = null; // ACK of our own move (early ACKs included)
+        if (!pendingSize && deferredMove) {
+          rideTo(deferredMove); // a racing external move is applied now
+          deferredMove = null;
+        }
+        return;
+      }
+      if (prevPos && matches(prevPos)) {
+        return; // stale echo of the PREVIOUS operation — ignore entirely
+      }
+      // External move racing our unconfirmed operation: save, never lose.
+      deferredMove = { x, y };
+      scheduleReClamp();
       return;
     }
-    // Confirmed external move: the mascot rides with the window.
-    const pin = {
-      x: (winSizeLogical.w - mascotSize) / 2,
-      y: winSizeLogical.h - mascotSize,
-    };
-    mascotScreenLogical = { x: x + pin.x, y: y + pin.y };
-    scheduleReClamp();
+    if (pendingSize) {
+      // Our resize is still unconfirmed; this move cannot confirm it.
+      if (prevPos && matches(prevPos)) {
+        return; // stale echo of the previous operation
+      }
+      deferredMove = { x, y };
+      scheduleReClamp();
+      return;
+    }
+    // Nothing pending: external move — the mascot rides; the newest
+    // external position wins over any deferred one.
+    rideTo({ x, y });
+    deferredMove = null;
   }
 
   /**
-   * onResized handler (physical payload). Confirms a pending own resize;
-   * stale echoes are ignored while our own resize is unconfirmed; a
-   * confirmed external resize updates the size only — the mascot's screen
-   * position does not depend on it.
+   * onResized handler (physical payload). Symmetric to the move handler:
+   * confirms a pending own resize, ignores stale echoes of the previous
+   * operation, defers external resizes racing an own operation (bounded),
+   * and accepts external resizes when nothing is pending. The mascot's
+   * screen position does not depend on the window size.
    */
   async function handleMascotWindowResized(payload: {
     width: number;
@@ -209,13 +257,26 @@
     const scale = await getCurrentWindow().scaleFactor();
     const w = payload.width / scale;
     const h = payload.height / scale;
+    const matches = (p: { w: number; h: number }) =>
+      Math.abs(p.w - w) <= PX_EPSILON && Math.abs(p.h - h) <= PX_EPSILON;
+    if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+      pendingPos = null;
+      pendingSize = null;
+    }
     if (pendingSize) {
-      if (
-        Math.abs(pendingSize.w - w) <= PX_EPSILON &&
-        Math.abs(pendingSize.h - h) <= PX_EPSILON
-      ) {
-        pendingSize = null; // own resize confirmed
+      if (matches(pendingSize)) {
+        pendingSize = null; // ACK of our own resize
+        if (!pendingPos && deferredMove) {
+          rideTo(deferredMove);
+          deferredMove = null;
+        }
+        return;
       }
+      if (prevSize && matches(prevSize)) {
+        return; // stale echo of the PREVIOUS operation
+      }
+      deferredMove = { x: deferredMove?.x ?? mascotScreenLogical.x - (winSizeLogical.w - mascotSize) / 2, y: deferredMove?.y ?? mascotScreenLogical.y - (winSizeLogical.h - mascotSize) };
+      scheduleReClamp();
       return;
     }
     winSizeLogical = { w, h };
@@ -232,13 +293,16 @@
    * drifts re-fits). Idempotent: a fit that would not change the window
    * makes no native calls.
    *
-   * Proving rounds 4/5: the fit computes from the view's OWN geometry state
+   * Proving rounds 4-6: the fit computes from the view's OWN geometry state
    * (`mascotScreenLogical` + `winSizeLogical` — the reconstructed rect is
    * analytically consistent by construction) and NEVER from a fresh OS
    * read — async WMs serve torn position/size pairs. The OS is read exactly
-   * once at boot. External moves/resizes arrive as onMoved/onResized,
-   * correlate against our pending applies (stale echoes ignored), and the
-   * debounced settle re-fits from the corrected state — the reconcile path.
+   * once at boot. Expected operations are REGISTERED BEFORE the native
+   * calls (early ACKs correlate correctly; errors/partial applies drop the
+   * pending and reconcile from events), external moves racing an own
+   * operation are saved as the deferred external move (never lost), and an
+   * own operation unconfirmed for PENDING_RECONCILE_MS is treated as lost
+   * on event and fit entry.
    */
   async function applyWindowFit(state: "open" | "collapsed"): Promise<void> {
     if (!fitContentEnabled) return;
@@ -261,12 +325,31 @@
           x: pos.x / scale + (winSizeLogical.w - mascotSize) / 2,
           y: pos.y / scale + winSizeLogical.h - mascotSize,
         };
+        prevPos = {
+          x: pos.x / scale,
+          y: pos.y / scale,
+        };
+        prevSize = {
+          w: winSizeLogical.w,
+          h: winSizeLogical.h,
+        };
       }
       // Own operations unconfirmed for too long are considered lost: reopen
-      // external event reconciliation (bounded, never silent forever).
-      if (Date.now() - pendingAt > PENDING_RECONCILE_MS) {
+      // external event reconciliation and honour a deferred external move.
+      if ((pendingPos || pendingSize) && Date.now() - pendingAt > PENDING_RECONCILE_MS) {
         pendingPos = null;
         pendingSize = null;
+        if (deferredMove) {
+          const pin = {
+            x: (winSizeLogical.w - mascotSize) / 2,
+            y: winSizeLogical.h - mascotSize,
+          };
+          mascotScreenLogical = {
+            x: deferredMove.x + pin.x,
+            y: deferredMove.y + pin.y,
+          };
+          deferredMove = null;
+        }
       }
       // Reconstruct the current window rect analytically from the tracked
       // state — always a consistent pair, immune to event ordering.
@@ -308,16 +391,33 @@
         // window that already contains it; shrinking after the move keeps
         // the old (larger) window around the moved pin. The mascot rides —
         // there is no content translate to clip or drift.
-        await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
-        await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        // The expected operation is REGISTERED BEFORE the calls so an early
+        // ACK correlates; prev* switches to the just-applied geometry so the
+        // PREVIOUS operation's late echo is filtered; on error the tracked
+        // state keeps its pre-fit values and the pendings are dropped (the
+        // events of a partial apply reconcile the remainder).
+        // The PREVIOUS operation's expected geometry (its pending if still
+        // unconfirmed, else the current applied rect) — payloads matching it
+        // are stale echoes of that operation, not external moves.
+        prevPos = pendingPos ?? { x: cur.x, y: cur.y };
+        prevSize = pendingSize ?? { w: cur.width, h: cur.height };
+        pendingPos = { x: fit.window.x, y: fit.window.y };
+        pendingSize = { w: fit.window.width, h: fit.window.height };
+        pendingAt = Date.now();
+        try {
+          await win.setSize(new LogicalSize(fit.window.width, fit.window.height));
+          await win.setPosition(new LogicalPosition(fit.window.x, fit.window.y));
+        } catch (err) {
+          pendingPos = null;
+          pendingSize = null;
+          scheduleReClamp();
+          throw err;
+        }
         winSizeLogical = { w: fit.window.width, h: fit.window.height };
         mascotScreenLogical = {
           x: fit.window.x + fit.anchor.x,
           y: fit.window.y + fit.anchor.y,
         };
-        pendingPos = { x: fit.window.x, y: fit.window.y };
-        pendingSize = { w: fit.window.width, h: fit.window.height };
-        pendingAt = Date.now();
       }
       const outer = await win.outerSize();
       physSize = { width: outer.width, height: outer.height };

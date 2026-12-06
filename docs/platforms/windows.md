@@ -119,15 +119,36 @@ starter-side implementation, not a library service:
   resize itself (its `show_overlay` still calls `set_size` on window creation and
   re-show, sized for the open menu).
 
-**Library API (MEGA-245).** The model itself is now published: `mascotWindowFit`
-computes the per-state fit (bottom-centre pin, K7 arc anchor, deterministic
-config-driven union — no DOM measurement) and `createMascotWindowFit` drives it over
-an injected window surface (`setSize` then `setPosition`, with stabilized geometry
-reads). Both enforce the two invariants hosts need: the mascot's screen rect is
-identical across state changes unless a work-area clamp displaces the window, and the
-visible content union is fully contained in the window. Configs whose arc dips below
-the mascot's bottom pin line are refused (`union-dips-below-pin`) instead of fitted
-with a window that clips the arc.
+**Library API (MEGA-245).** The per-state fit is published as a trio in
+`@orbitkit/ui`:
+
+- `mascotWindowFit` — the pure model: bottom/top/left/right pin derived from
+  the K7 arc side, arc union computed from the config (no DOM measurement),
+  logical math with outward-rounded physical output.
+- `createMascotWindowFit` — the controller over an injected window surface.
+  It orders every fit as: confirm the previous apply is ACKed by the reads →
+  sample geometry until two consecutive reads agree → fit → write
+  `setSize` then `setPosition` with the client→outer shadow offset
+  compensated (`outer = target_client − (inner − outer)`) → read back the
+  applied geometry. If the window manager adjusted the request, it re-fits
+  FROM the applied rect (convergence); if reads keep changing or the
+  previous apply is unconfirmed, it DEFERS with
+  `{ok:false, reason:"geometry-unconfirmed" | "geometry-unstable"}` and
+  never anchors on the unconfirmed pair.
+- `createTauriMascotFitWindow` — the ready Tauri adapter: wraps the real
+  `Window` in explicit `PhysicalSize`/`PhysicalPosition` writes (plain
+  objects serialize to garbage through the runtime) and supplies the outer
+  frame for the compensation.
+
+Both model and controller hold the two invariants hosts need: the mascot's
+applied screen rect is identical across state changes unless a work-area
+clamp displaces the window, and the visible content union is fully contained
+in the applied window. The pin side follows the arc side — arc `top` pins the
+mascot bottom-centre, arc `bottom` pins it top-centre, arc `left` pins it
+right-centre, arc `right` pins it left-centre — so the window always grows
+AWAY from the mascot (the left-side Transcripter arc now fits; mirror the CSS
+pin accordingly). A union extending past the pin edge is refused
+(`union-extends-past-pin`) instead of fitted with a clipping window.
 
 **Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
 host must integrate the controller side as the starter does — the `windowFit` math, the
@@ -145,11 +166,14 @@ window edge). The bottom-centre pin plus the deterministic union is what removes
 failure modes; `packages/orbitkit/src/mascotWindowFit.test.ts` pins this as a
 regression test.
 
-**Geometry source (Windows).** Feed the fit with CLIENT-area geometry — Tauri
-`innerPosition()` / `innerSize()`, never `outerPosition()` / `outerSize()`. On
-frameless windows with a shadow, tao offsets the outer frame (the delta is ≈ 0 on X11
-but non-zero on Windows); outer-based fits displace the content by exactly that offset
-on every state change.
+**Geometry source (Windows).** The fit computes CLIENT coordinates — reads
+must come from Tauri `innerPosition()` / `innerSize()`. The runtime
+`setPosition` writes the OUTER frame, and on frameless windows with a shadow
+tao offsets that frame (the delta is ≈ 0 on X11 but non-zero on Windows), so
+the controller reads `outerPosition()` too and compensates every write
+(`outer = target_client − (inner − outer)`). Hand-rolled callers that skip
+this compensation drift by the shadow offset on every state change; use
+`createTauriMascotFitWindow` instead.
 
 **What the model guarantees — and what it does not.** The collapsed window fits the
 mascot plus the model's `menuPad` (8 px in the starter) above and on both sides; the bottom
@@ -194,17 +218,47 @@ OrbitKit older than 0.4.0. The required setup, in order:
 }
 ```
 
-3. Drive the window with the library's per-state fit controller — `createMascotWindowFit`
-   (or the pure `mascotWindowFit` model) from `@orbitkit/ui` (MEGA-245). It implements
-   the bottom-centre-pin model directly; hand-rolling a fit from DOM measurement
-   instead reproduces the drift/clip failures documented in
-   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state).
-   Keep the bottom-centre CSS pin (`left: 50%; bottom: 0`), queue
-   `fit("open" | "collapsed")` on the menu open/close hooks, feed it CLIENT-area
-   geometry (`innerPosition()` / `innerSize()`, see section 5.2), and grant the
-   permissions from section 5.4. The starter
-   (`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) remains
-   the reference integration.
+3. Drive the window with the library's per-state fit controller —
+   `createMascotWindowFit` over `createTauriMascotFitWindow` (MEGA-245; see
+   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)).
+   Hand-rolling a fit from DOM measurement instead reproduces the drift/clip
+   failures documented in section 5.2.
+
+```ts
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  createMascotWindowFit,
+  createTauriMascotFitWindow,
+} from "@orbitkit/ui";
+
+const fit = createMascotWindowFit({
+  window: createTauriMascotFitWindow(
+    getCurrentWindow(), // the `orbitkit-mascot` window
+    async () => {
+      // orbitkit plugin `mascot_monitor`: physical work area of the
+      // monitor hosting the mascot (camelCase `PhysRect`).
+      const m = await invoke<{ workArea: { x: number; y: number; width: number; height: number } }>(
+        "plugin:orbitkit|mascot_monitor",
+      );
+      return m.workArea;
+    },
+  ),
+  config: { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 },
+});
+
+// On menu open / close (queueing fits is safe: they defer while the
+// window manager is still acknowledging the previous one):
+await fit.fit("open");
+await fit.fit("collapsed");
+```
+
+Keep the mascot's CSS pin matching the arc side (arc `top` →
+`left:50%; bottom:0`; arc `left` → `right:0; top:50%`; etc.), feed it
+CLIENT-area geometry (the adapter does), and grant the permissions from
+section 5.4. The starter
+(`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) remains
+the reference integration.
 
 With that integration the collapsed window shrinks to mascot + `menuPad` (112×104 for a
 96 px mascot with no visible bubble/badge) and grows by the menu size only while the

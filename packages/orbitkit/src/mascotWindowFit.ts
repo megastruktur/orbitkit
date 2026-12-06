@@ -1,33 +1,36 @@
 /**
  * MEGA-245 C1/C2: reusable per-state mascot window fit model — the proven
  * MEGA-240 starter model (examples/starter/src/lib/windowFit.ts) published as
- * a library API, so host overlays do not re-derive it.
+ * a library API, generalized to the four K7 arc-anchor sides.
  *
- * Contract (the two invariants the Transcripter MEGA-248 integration broke):
+ * Contract (the invariants hosts need):
  *  (a) the mascot's SCREEN rect is identical before and after a fit, unless a
  *      work-area clamp displaces the window (the mascot then yields to the
- *      edge like any OS window — drift equals the clamp delta, never a clip);
+ *      edge like any OS window — drift equals the clamp delta, never a clip;
+ *      edge policy is a captain-level decision, see docs §5.2);
  *  (b) the state union of the VISIBLE content is fully contained in the
  *      fitted window (overflow <= 0 per side).
  *
  * How it holds them — and what hosts must mirror in CSS:
- *  - The mascot is pinned BOTTOM-CENTRE inside the window
- *    (`left: 50%; bottom: 0`), so its window-local position is a pure
- *    function of the window size. The model NEVER reads the DOM: the content
- *    union is computed deterministically from the config (mascot box, K7 arc
- *    anchor + radius + itemSize, declared transient rects). Measuring a
- *    centered DOM union and then resizing has no fixed point — the union
- *    moves with the resize it caused (see the anti-pattern regression test).
- *  - The K7 arc origin is anchored to the mascot via `resolveMenuOrigin`
- *    (`arcPosition`, default top: centred above the mascot, `headGap` above
- *    its top edge); discs are placed on K3 angles (0 = right, clockwise,
- *    screen y down) resolved from `arcPosition` + `arcSpan` exactly like
- *    `resolveMenuAngles` does for `"arc"` layouts.
- *  - Padding grows above + sides only: the window's bottom edge stays at the
- *    mascot's bottom line, which is what makes the pin exact. A state union
- *    that dips below that line cannot be shown by a bottom-pinned layout at
- *    all — the fit refuses it (`ok: false`, reason `union-dips-below-pin`)
- *    instead of returning a window that clips the arc.
+ *  - The mascot is PINNED inside the window so its window-local position is a
+ *    pure function of the window size; the pin side follows the arc side so
+ *    the window always grows AWAY from the mascot:
+ *      arc `top`    → mascot pinned bottom-centre (`left:50%; bottom:0`)
+ *      arc `bottom` → mascot pinned top-centre    (`left:50%; top:0`)
+ *      arc `left`   → mascot pinned right-centre   (`right:0; top:50%`)
+ *      arc `right`  → mascot pinned left-centre    (`left:0; top:50%`)
+ *    (vertical/horizontal centring is the CSS `50%` axis; the model's
+ *    `pinLocal` returns the exact position for the chosen mode.)
+ *  - The model NEVER reads the DOM: the content union is computed
+ *    deterministically from the config (mascot box, K7 arc anchor +
+ *    radius + itemSize via `resolveMenuAngles`-equivalent span math,
+ *    declared transient rects). Measuring a DOM union and then resizing has
+ *    no fixed point — the union moves with the resize it caused (see the
+ *    anti-pattern regression test).
+ *  - Padding grows on the three non-pin edges only; the pin edge stays flush
+ *    with the mascot. A state union that extends PAST the pin edge cannot be
+ *    shown by the pinned layout at all — the fit refuses it
+ *    (`union-extends-past-pin`) instead of returning a clipping window.
  *
  * Coordinates: geometry is computed in logical px and returned both logical
  * and physical (K9/K11: config sizes are logical, window placement is
@@ -36,13 +39,17 @@
  *
  * Geometry source (Windows): feed the model and controller with CLIENT-area
  * geometry — Tauri `innerPosition()`/`innerSize()`, never
- * `outerPosition()`/`outerSize()`. On frameless windows with a shadow tao
- * offsets the outer frame (tao 0.38 `set_inner_size` → `window_size_offsets`);
- * the delta is ~0 on X11 but non-zero on Windows, and mixing the two origins
- * displaces every fit by exactly that offset.
+ * `outerPosition()`/`outerSize()` as the client position. On frameless
+ * windows with a shadow tao offsets the outer frame (tao 0.38
+ * `set_inner_size` → `window_size_offsets`); the delta is ~0 on X11 but
+ * non-zero on Windows, and the runtime `setPosition` writes the OUTER frame —
+ * the controller therefore compensates `target_client − (inner − outer)`
+ * explicitly (see `createMascotWindowFit`); hand-rolled callers must do the
+ * same or use the ready `createTauriMascotFitWindow` adapter.
  *
- * The module never imports `@tauri-apps/api`; the Tauri `Window` surface is
- * injected (same pattern as `RoamWindow`/`ParkWindow`).
+ * The pure model never imports `@tauri-apps/api`; the Tauri `Window` surface
+ * is injected (same pattern as `RoamWindow`/`ParkWindow`). The ready-made
+ * Tauri adapter lives in `mascotWindowFitTauri.ts`.
  */
 
 import { resolveMenuOrigin, type AnchorRect } from "./geometry.js";
@@ -56,6 +63,9 @@ export interface LogicalPoint {
 
 /** Content state whose union the window must cover. */
 export type MascotFitState = "open" | "collapsed";
+
+/** K7 arc-anchor side; also selects the mascot pin (see module header). */
+export type MascotArcPosition = NonNullable<AnchorRect["position"]>;
 
 export interface MascotWindowFitInput {
   /** Current mascot window CLIENT rect, logical screen coords. */
@@ -72,20 +82,19 @@ export interface MascotWindowFitInput {
   itemSize: number;
   /** K7 gap between the mascot edge and the arc origin, logical px. */
   headGap: number;
-  /** Transparent padding kept around the union (above + sides), logical px. */
+  /** Transparent padding on the three non-pin edges, logical px. */
   menuPad: number;
   /** Content state whose union the window must cover. */
   state: MascotFitState;
   /** K7 arc-anchor side; default `"top"` (arc centred above the mascot). */
-  arcPosition?: AnchorRect["position"];
+  arcPosition?: MascotArcPosition;
   /** Arc span in degrees, centred on the `arcPosition` side; default 180. */
   arcSpan?: number;
   /**
    * Additional VISIBLE content rects (speech bubble, badge) in CURRENT
    * window-local logical coords. Unioned into both states so transient
-   * content is never clipped. Must not extend below the mascot's bottom
-   * line — the bottom-centre pin cannot show it (the fit refuses such
-   * input with `union-dips-below-pin`).
+   * content is never clipped. Must not extend past the pin edge — the pinned
+   * layout cannot show it (the fit refuses such input).
    */
   extraRects?: readonly LogicalRect[];
 }
@@ -93,6 +102,8 @@ export interface MascotWindowFitInput {
 export interface MascotWindowFitSuccess {
   ok: true;
   state: MascotFitState;
+  /** Mascot pin derived from `arcPosition`. */
+  pin: MascotPin;
   /** Window CLIENT rect, logical screen coords, covering the state union. */
   window: LogicalRect;
   /** `window` rounded outwards to physical px (K9). */
@@ -101,7 +112,7 @@ export interface MascotWindowFitSuccess {
   mascotScreen: LogicalRect;
   /** `mascotScreen` rounded outwards to physical px. */
   mascotScreenPhysical: PhysicalRect;
-  /** Mascot top-left inside `window` — the CSS bottom-centre pin itself. */
+  /** Mascot top-left inside `window` — the CSS pin itself. */
   pinLocal: LogicalPoint;
   /** Content union in the RETURNED window's local logical coords. */
   contentUnion: LogicalRect;
@@ -114,18 +125,46 @@ export interface MascotWindowFitSuccess {
 
 export interface MascotWindowFitViolation {
   ok: false;
-  /** The state union extends below the mascot's bottom pin line. */
-  reason: "union-dips-below-pin";
-  /** How far below, logical px (> 0). */
-  overflowBelowPin: number;
+  /** The state union extends past the pin edge; the pinned layout cannot
+   * show it (grow the window away from the mascot instead — pick the
+   * `arcPosition` whose pin side matches where the menu must open). */
+  reason: "union-extends-past-pin";
+  /** How far past the pin edge, logical px (> 0). */
+  overflowPastPin: number;
+}
+
+/** Fit could not run on trustworthy geometry (deferred, nothing applied). */
+export interface MascotWindowFitDeferred {
+  ok: false;
+  /** `geometry-unconfirmed` — a previously applied fit is not yet ACKed by
+   * the window manager's reads; `geometry-unstable` — reads kept changing. */
+  reason: "geometry-unconfirmed" | "geometry-unstable";
 }
 
 export type MascotWindowFitResult =
   | MascotWindowFitSuccess
   | MascotWindowFitViolation;
 
+/** Which window edge the mascot sits flush with (from `arcPosition`). */
+export type MascotPin = "bottom" | "top" | "right" | "left";
+
 /** Tolerance for float angle math (logical px). */
 const EPS = 1e-9;
+
+const PIN_BY_ARC: Record<MascotArcPosition, MascotPin> = {
+  top: "bottom",
+  bottom: "top",
+  left: "right",
+  right: "left",
+};
+
+/** Centre angle (K3: 0 = right, clockwise, screen y down) per arc side. */
+const CENTRE_BY_ARC: Record<MascotArcPosition, number> = {
+  top: -90,
+  right: 0,
+  bottom: 90,
+  left: 180,
+};
 
 /** Nudges `pos` so [pos, pos + size] lies inside [areaPos, areaPos + areaSize]. */
 function clampRange(
@@ -141,7 +180,7 @@ function clampRange(
 }
 
 /** Rounds a logical rect OUTWARDS to physical px (K9: min floored, max ceiled). */
-function physicalRect(rect: LogicalRect, scale: number): PhysicalRect {
+export function physicalRectOf(rect: LogicalRect, scale: number): PhysicalRect {
   const x = Math.floor(rect.x * scale);
   const y = Math.floor(rect.y * scale);
   return {
@@ -164,16 +203,11 @@ function arcExtremeOffsets(
   span: number,
   radius: number,
 ): { minX: number; maxX: number; minY: number; maxY: number } {
-  const start = ((centre - span / 2) % 360 + 360) % 360;
-  const end = ((centre + span / 2) % 360 + 360) % 360;
   if (span >= 360) {
-    return {
-      minX: -radius,
-      maxX: radius,
-      minY: -radius,
-      maxY: radius,
-    };
+    return { minX: -radius, maxX: radius, minY: -radius, maxY: radius };
   }
+  const start = (((centre - span / 2) % 360) + 360) % 360;
+  const end = (((centre + span / 2) % 360) + 360) % 360;
   const wraps = start > end; // arc crosses 0
   const inArc = (angle: number): boolean => {
     const a = ((angle % 360) + 360) % 360;
@@ -181,11 +215,8 @@ function arcExtremeOffsets(
   };
 
   const candidates = CARDINALS.filter(inArc);
-  if (!candidates.includes(((start % 360) + 360) % 360)) {
-    candidates.push(((start % 360) + 360) % 360);
-  }
-  if (!candidates.includes(((end % 360) + 360) % 360)) {
-    candidates.push(((end % 360) + 360) % 360);
+  for (const endpoint of [start, end]) {
+    if (!candidates.includes(endpoint)) candidates.push(endpoint);
   }
 
   let minX = Infinity;
@@ -206,9 +237,9 @@ function arcExtremeOffsets(
  * Computes the window rect that fits the requested content-state union,
  * keeping the mascot's screen position identical to its rendered position
  * inside `input.window`. The caller must keep layout and window in sync (the
- * controller samples until two consecutive geometry reads agree). Pure
- * per-call; `pinLocal`/`contentUnion` describe the RETURNED rect and are
- * valid until the next fit.
+ * controller samples reads and refits from APPLIED geometry — see
+ * `createMascotWindowFit`). Pure per-call; `pinLocal`/`contentUnion` describe
+ * the RETURNED rect and are valid until the next fit.
  */
 export function mascotWindowFit(
   input: MascotWindowFitInput,
@@ -217,12 +248,18 @@ export function mascotWindowFit(
   if (!Number.isFinite(input.scale) || input.scale <= 0) {
     throw new RangeError(`mascotWindowFit: invalid scale ${input.scale}`);
   }
+  const arcPosition = input.arcPosition ?? "top";
+  const pin = PIN_BY_ARC[arcPosition];
 
-  // CSS pins the mascot bottom-centre: local position is pure in the size.
-  const mascotLocalNow: LogicalPoint = {
-    x: (input.window.width - m) / 2,
-    y: input.window.height - m,
-  };
+  // CSS pins the mascot: window-local position is pure in the window size.
+  const mascotLocalNow: LogicalPoint =
+    pin === "bottom"
+      ? { x: (input.window.width - m) / 2, y: input.window.height - m }
+      : pin === "top"
+        ? { x: (input.window.width - m) / 2, y: 0 }
+        : pin === "right"
+          ? { x: input.window.width - m, y: (input.window.height - m) / 2 }
+          : { x: 0, y: (input.window.height - m) / 2 };
   // Mascot top-left in logical screen coords, right now (rendered position).
   const g: LogicalPoint = {
     x: input.window.x + mascotLocalNow.x,
@@ -236,15 +273,8 @@ export function mascotWindowFit(
   let maxY = m;
 
   if (input.state === "open") {
-    const arcPosition = input.arcPosition ?? "top";
     const arcSpan = input.arcSpan ?? 180;
-    const centreByPosition: Record<string, number> = {
-      top: -90,
-      right: 0,
-      bottom: 90,
-      left: 180,
-    };
-    const centre = centreByPosition[arcPosition] ?? -90;
+    const centre = CENTRE_BY_ARC[arcPosition];
     // K7 arc origin, mascot-local (mascot anchor rect at (0,0,m,m)).
     const origin = resolveMenuOrigin(
       { x: 0, y: 0, width: m, height: m, position: arcPosition },
@@ -262,53 +292,79 @@ export function mascotWindowFit(
     minX = Math.min(minX, r.x - mascotLocalNow.x);
     minY = Math.min(minY, r.y - mascotLocalNow.y);
     maxX = Math.max(maxX, r.x + r.width - mascotLocalNow.x);
-    // Below-the-pin content is checked after the union: the bottom-centre
-    // CSS pin fixes the window bottom at the mascot's bottom line, so the
-    // layout cannot show anything under it.
     maxY = Math.max(maxY, r.y + r.height - mascotLocalNow.y);
   }
 
-  if (maxY > m + EPS) {
+  // A union extending past the pin edge cannot be shown by the pinned
+  // layout: the window grows away from the mascot, never through it.
+  const pastPin =
+    pin === "bottom"
+      ? maxY - m
+      : pin === "top"
+        ? -minY
+        : pin === "right"
+          ? maxX - m
+          : -minX;
+  if (pastPin > EPS) {
     return {
       ok: false,
-      reason: "union-dips-below-pin",
-      overflowBelowPin: maxY - m,
+      reason: "union-extends-past-pin",
+      overflowPastPin: pastPin,
     };
   }
 
-  // Padding grows above + sides only — the bottom edge stays exactly at the
-  // mascot's bottom so the CSS bottom-centre pin is exact.
-  const minXp = minX - input.menuPad;
-  const minYp = minY - input.menuPad;
-  const maxXp = maxX + input.menuPad;
+  // Padding grows on the three non-pin edges (pin edge stays flush).
+  const padLeft = pin === "left" ? 0 : input.menuPad;
+  const padRight = pin === "right" ? 0 : input.menuPad;
+  const padTop = pin === "top" ? 0 : input.menuPad;
+  const padBottom = pin === "bottom" ? 0 : input.menuPad;
+  const minXp = minX - padLeft;
+  const maxXp = maxX + padRight;
+  const minYp = minY - padTop;
+  const maxYp = maxY + padBottom;
 
-  // Pin-anchored containment constraints (MEGA-240 review fix):
-  //   (W-m)/2 + minXp >= 0  →  W >= m - 2*minXp      (left edge covered)
-  //   (W-m)/2 + maxXp <= W  →  W >= 2*maxXp - m      (right edge covered)
-  //   (H-m)   + minYp >= 0  →  H >= m - minYp        (top edge covered)
-  const width = Math.ceil(Math.max(m - 2 * minXp, 2 * maxXp - m));
-  const height = Math.ceil(m - minYp);
+  // Pin-anchored containment constraints (MEGA-240 review fix, per pin):
+  //   bottom pin: (W-m)/2 + minXp >= 0 → W >= m - 2*minXp (left covered)
+  //               (W-m)/2 + maxXp <= W → W >= 2*maxXp - m   (right covered)
+  //               (H-m)   + minYp >= 0 → H >= m - minYp     (top covered)
+  //   top pin:    same W constraints; (m) + maxYp <= H → H >= m + maxYp.
+  //   right pin:  (W-m)   + minXp >= 0 → W >= m - minXp     (left covered)
+  //               (H-m)/2 + minYp >= 0 → H >= m - 2*minYp   (top covered)
+  //               (H-m)/2 + maxYp <= H → H >= 2*maxYp - m   (bottom covered)
+  //   left pin:   mirrored W; same H constraints as right pin.
+  let width: number;
+  let height: number;
+  if (pin === "bottom") {
+    width = Math.ceil(Math.max(m - 2 * minXp, 2 * maxXp - m));
+    height = Math.ceil(m - minYp);
+  } else if (pin === "top") {
+    width = Math.ceil(Math.max(m - 2 * minXp, 2 * maxXp - m));
+    height = Math.ceil(m + maxYp);
+  } else if (pin === "right") {
+    width = Math.ceil(m - minXp);
+    height = Math.ceil(Math.max(m - 2 * minYp, 2 * maxYp - m));
+  } else {
+    width = Math.ceil(m + maxXp);
+    height = Math.ceil(Math.max(m - 2 * minYp, 2 * maxYp - m));
+  }
   // The mascot's window-local position is the CSS pin by construction.
-  const pinLocal: LogicalPoint = { x: (width - m) / 2, y: height - m };
+  const pinLocal: LogicalPoint =
+    pin === "bottom"
+      ? { x: (width - m) / 2, y: height - m }
+      : pin === "top"
+        ? { x: (width - m) / 2, y: 0 }
+        : pin === "right"
+          ? { x: width - m, y: (height - m) / 2 }
+          : { x: 0, y: (height - m) / 2 };
 
   // Ideal window position keeps the mascot's screen position exactly; a
   // work-area clamp moves the window (the mascot rides along and yields to
-  // the edge like any OS window — never clipped: the window bottom is the
-  // mascot's bottom by the pin construction).
+  // the edge like any OS window — never clipped: the pin edge is the
+  // mascot's edge by construction).
   const idealX = g.x - pinLocal.x;
   const idealY = g.y - pinLocal.y;
-  const cx = clampRange(
-    idealX,
-    width,
-    input.workArea.x,
-    input.workArea.width,
-  );
-  const cy = clampRange(
-    idealY,
-    height,
-    input.workArea.y,
-    input.workArea.height,
-  );
+  const cx = clampRange(idealX, width, input.workArea.x, input.workArea.width);
+  const cy = clampRange(idealY, height, input.workArea.y, input.workArea.height);
 
   const window: LogicalRect = { x: cx, y: cy, width, height };
   const mascotScreen: LogicalRect = {
@@ -327,10 +383,11 @@ export function mascotWindowFit(
   return {
     ok: true,
     state: input.state,
+    pin,
     window,
-    windowPhysical: physicalRect(window, input.scale),
+    windowPhysical: physicalRectOf(window, input.scale),
     mascotScreen,
-    mascotScreenPhysical: physicalRect(mascotScreen, input.scale),
+    mascotScreenPhysical: physicalRectOf(mascotScreen, input.scale),
     pinLocal,
     contentUnion,
     overflow: {
@@ -345,17 +402,20 @@ export function mascotWindowFit(
 
 /**
  * Structural subset of Tauri's `Window` the controller needs — the host
- * injects the real Tauri window. Geometry MUST come from the client-area
- * getters (`innerPosition`/`innerSize`): on frameless shadowed windows tao's
- * outer frame is offset by the shadow (Windows ≠ 0, X11 ≈ 0), and outer-based
- * fits displace the content by exactly that offset (MEGA-245 C4).
+ * injects the real Tauri window (ready-made: `createTauriMascotFitWindow`).
+ * Geometry MUST come from the client-area getters (`innerPosition`/
+ * `innerSize`); `outerPosition` is read only to compensate the shadow offset
+ * when writing the position (the runtime `setPosition` moves the OUTER
+ * frame). On frameless shadowed windows the inner−outer delta is non-zero on
+ * Windows and ~0 on X11 (tao `window_size_offsets`).
  */
 export interface MascotFitWindowSurface {
   innerPosition(): Promise<PhysicalPoint>;
+  outerPosition(): Promise<PhysicalPoint>;
   innerSize(): Promise<{ width: number; height: number }>;
   scaleFactor(): Promise<number>;
   /** Work area of the mascot's monitor, physical screen coords (e.g. the
-   * orbitkit plugin's `mascot_monitor`). */
+   * orbitkit plugin's `mascot_monitor` → `workArea`). */
   workArea(): Promise<PhysicalRect>;
   setSize(size: { width: number; height: number }): Promise<void>;
   setPosition(position: PhysicalPoint): Promise<void>;
@@ -367,98 +427,221 @@ export interface MascotWindowFitConfig {
   itemSize: number;
   headGap: number;
   menuPad: number;
-  arcPosition?: AnchorRect["position"];
+  arcPosition?: MascotArcPosition;
   arcSpan?: number;
 }
 
 export interface CreateMascotWindowFitOptions {
   window: MascotFitWindowSurface;
   config: MascotWindowFitConfig;
-  /** Budget for torn geometry reads before fitting anyway (default 3). */
+  /** Budget for unstable geometry reads before deferring (default 3). */
   readAttempts?: number;
+  /** Budget for confirming a previously applied fit before deferring
+   * (default 5; the window manager acknowledges resizes asynchronously). */
+  confirmAttempts?: number;
 }
+
+export interface MascotWindowFitApplied {
+  /** Client origin + size as READ BACK after the apply (physical px). */
+  position: PhysicalPoint;
+  size: { width: number; height: number };
+  /** True when the window manager adjusted the request and the controller
+   * re-fit from the applied geometry (convergence pass). */
+  refit: boolean;
+}
+
+export type MascotWindowFitControllerResult =
+  | (MascotWindowFitSuccess & { applied: MascotWindowFitApplied })
+  | MascotWindowFitViolation
+  | MascotWindowFitDeferred;
 
 export interface MascotWindowFitController {
   /**
    * Fits the window to `state`'s content union (+ `extraRects`, window-local
-   * logical coords in the CURRENT window). Applies the physical result via
-   * `setSize` then `setPosition`; a violation result applies nothing.
+   * logical coords in the CURRENT window). Defers (no setters called) while
+   * a previous fit is unconfirmed or reads are unstable.
    */
   fit(
     state: MascotFitState,
     extraRects?: readonly LogicalRect[],
-  ): Promise<MascotWindowFitResult>;
+  ): Promise<MascotWindowFitControllerResult>;
 }
+
+const samePoint = (a: PhysicalPoint, b: PhysicalPoint) =>
+  a.x === b.x && a.y === b.y;
+const sameSize = (
+  a: { width: number; height: number },
+  b: { width: number; height: number },
+) => a.width === b.width && a.height === b.height;
 
 /**
  * Builds the per-state fit controller over an injected window surface.
- * Reads are stabilized: geometry is sampled until two consecutive reads
- * agree (or the budget is spent), so a resize still propagating through the
- * window manager never feeds a torn rect into the model.
+ *
+ * Ordering guarantees:
+ *  1. A previously applied fit must be ACKed by the reads before a new fit
+ *     computes from them; otherwise the fit DEFERS (`geometry-unconfirmed`)
+ *     — an anchor is never computed from an unconfirmed pair.
+ *  2. Geometry reads must agree twice in a row; otherwise the fit DEFERS
+ *     (`geometry-unstable`) instead of applying a torn rect.
+ *  3. The computed position is written as
+ *     `target_client − (inner − outer)` — the runtime `setPosition` moves
+ *     the OUTER frame, so the shadow offset must be compensated explicitly.
+ *  4. After applying, the controller reads back the applied client geometry;
+ *     if the window manager adjusted it, the fit recomputes FROM the applied
+ *     rect (convergence pass) — the physical anchor stays self-consistent.
  */
 export function createMascotWindowFit(
   options: CreateMascotWindowFitOptions,
 ): MascotWindowFitController {
-  const attempts = options.readAttempts ?? 3;
-
-  const readStable = async (): Promise<{
-    pos: PhysicalPoint;
-    size: { width: number; height: number };
-    scale: number;
-    work: PhysicalRect;
-  }> => {
-    let prev: string | null = null;
-    let current = await readOnce();
-    for (let i = 0; i < attempts; i++) {
-      const key = JSON.stringify(current.pos) + JSON.stringify(current.size);
-      if (key === prev) return current;
-      prev = key;
-      current = await readOnce();
-    }
-    return current;
-  };
+  const readAttempts = options.readAttempts ?? 3;
+  const confirmAttempts = options.confirmAttempts ?? 5;
+  let pending: { pos: PhysicalPoint; size: { width: number; height: number } } | null =
+    null;
 
   const readOnce = async () => {
-    const [pos, size, scale, work] = await Promise.all([
+    const [pos, outer, size, scale, work] = await Promise.all([
       options.window.innerPosition(),
+      options.window.outerPosition(),
       options.window.innerSize(),
       options.window.scaleFactor(),
       options.window.workArea(),
     ]);
-    return { pos, size, scale, work };
+    return { pos, outer, size, scale, work };
   };
 
   return {
     async fit(state, extraRects) {
-      const { pos, size, scale, work } = await readStable();
-      const result = mascotWindowFit({
+      // 1. Confirm the previously applied fit.
+      if (pending) {
+        let confirmed = false;
+        for (let i = 0; i < confirmAttempts; i++) {
+          const r = await readOnce();
+          if (
+            samePoint(r.pos, pending.pos) &&
+            sameSize(r.size, pending.size)
+          ) {
+            confirmed = true;
+            break;
+          }
+        }
+        if (!confirmed) {
+          return { ok: false, reason: "geometry-unconfirmed" };
+        }
+        pending = null;
+      }
+
+      // 2. Stable reads.
+      let read = await readOnce();
+      let stable = false;
+      for (let i = 0; i < readAttempts; i++) {
+        const next = await readOnce();
+        if (samePoint(next.pos, read.pos) && sameSize(next.size, read.size)) {
+          stable = true;
+          break;
+        }
+        read = next;
+      }
+      if (!stable) {
+        return { ok: false, reason: "geometry-unstable" };
+      }
+
+      // 3. Fit, apply with outer compensation, verify, converge.
+      const clientOffset = (): PhysicalPoint => ({
+        x: read.pos.x - read.outer.x,
+        y: read.pos.y - read.outer.y,
+      });
+      const buildInput = (
+        pos: PhysicalPoint,
+        size: { width: number; height: number },
+      ) => ({
         window: {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: size.width / scale,
-          height: size.height / scale,
+          x: pos.x / read.scale,
+          y: pos.y / read.scale,
+          width: size.width / read.scale,
+          height: size.height / read.scale,
         },
         workArea: {
-          x: work.x / scale,
-          y: work.y / scale,
-          width: work.width / scale,
-          height: work.height / scale,
+          x: read.work.x / read.scale,
+          y: read.work.y / read.scale,
+          width: read.work.width / read.scale,
+          height: read.work.height / read.scale,
         },
-        scale,
+        scale: read.scale,
         state,
         extraRects,
         ...options.config,
       });
+
+      let result = mascotWindowFit(buildInput(read.pos, read.size));
       if (!result.ok) return result;
-      await options.window.setSize({
-        width: result.windowPhysical.width,
-        height: result.windowPhysical.height,
-      });
-      await options.window.setPosition({
-        x: result.windowPhysical.x,
-        y: result.windowPhysical.y,
-      });
-      return result;
+
+      let applied: MascotWindowFitApplied | null = null;
+      let refit = false;
+      for (let pass = 0; pass < 2; pass++) {
+        const target = result.windowPhysical;
+        const offset = clientOffset();
+        const writePos = {
+          x: target.x - offset.x,
+          y: target.y - offset.y,
+        };
+        await options.window.setSize({
+          width: target.width,
+          height: target.height,
+        });
+        await options.window.setPosition(writePos);
+
+        // Verify: read until the request is ACKed (client area == target),
+        // a STABLE adjusted value appears (window manager clamped/rounded —
+        // re-fit from that reality), or the budget burns out with reads
+        // still changing (defer; never anchor on an unconfirmed pair).
+        const requested = { pos: { x: target.x, y: target.y }, size: target };
+        let observed = await readOnce();
+        let acked =
+          samePoint(observed.pos, requested.pos) &&
+          sameSize(observed.size, requested.size);
+        let adjusted: { pos: PhysicalPoint; size: { width: number; height: number } } | null =
+          null;
+        if (!acked) {
+          for (let i = 1; i < confirmAttempts; i++) {
+            const r = await readOnce();
+            if (
+              samePoint(r.pos, requested.pos) &&
+              sameSize(r.size, requested.size)
+            ) {
+              observed = r;
+              acked = true;
+              break;
+            }
+            if (samePoint(r.pos, observed.pos) && sameSize(r.size, observed.size)) {
+              observed = r; // stable non-requested: real adjustment
+              adjusted = r;
+              break;
+            }
+            observed = r; // still changing
+          }
+          if (!acked && !adjusted) {
+            // Reads kept changing across the whole budget: no trustworthy
+            // geometry — defer, nothing is anchored.
+            pending = { pos: observed.pos, size: observed.size };
+            return { ok: false, reason: "geometry-unconfirmed" };
+          }
+        }
+        applied = { position: observed.pos, size: observed.size, refit };
+        pending = { pos: observed.pos, size: observed.size };
+        if (acked) break;
+        // Window manager adjusted the request: re-fit FROM the applied
+        // geometry so the physical anchor stays self-consistent.
+        read = observed;
+        result = mascotWindowFit(buildInput(observed.pos, observed.size));
+        if (!result.ok) return result;
+        refit = true;
+      }
+      if (!applied) {
+        // Unreachable (loop always applies at least once); kept for type
+        // soundness.
+        return { ok: false, reason: "geometry-unstable" };
+      }
+      return { ...result, applied };
     },
   };
 }

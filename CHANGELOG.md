@@ -12,13 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Per-state mascot window fit as a library API (`@orbitkit/ui`)** — `mascotWindowFit` /
-  `createMascotWindowFit` (MEGA-245): the MEGA-240 starter model (bottom-centre pin, K7
-  arc anchor, deterministic union — no DOM measurement) published for host overlays.
-  Guarantees the mascot's screen rect is immovable across state changes (minus an
-  explicit work-area clamp) and the content union is fully contained in the window;
-  pin-violating arcs are refused (`union-dips-below-pin`). Geometry must come from
-  Tauri `innerPosition()` / `innerSize()` (outer frames are shadow-offset on Windows).
-  Regression tests pin the closed→open→closed invariants at scale 1.0/1.5 and the
+  `createMascotWindowFit` / `createTauriMascotFitWindow` (MEGA-245): the MEGA-240 starter
+  model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
+  the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
+  right-centre pin, …), so the window always grows away from the mascot. The controller
+  compensates the tao client→outer shadow offset on every write, verifies the applied
+  geometry by reading it back (re-fitting from the applied rect when the window manager
+  adjusted it) and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of
+  anchoring on torn or unconfirmed reads. Unions extending past the pin edge are refused
+  (`union-extends-past-pin`). Regression suites: vitest unit invariants plus a
+  `node --test` applied-cycle entrypoint (`pnpm --filter @orbitkit/ui test:node`) covering
+  scale 1.0/1.5, shadow offsets, edge clamp, side arcs and delayed reads, and pinning the
   centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc clipping) that
   motivated the API.
 

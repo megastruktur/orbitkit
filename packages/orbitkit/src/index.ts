@@ -10,19 +10,27 @@ export type { AnchorRect, MenuOrigin } from "./geometry.js";
 export {
   createMascotWindowFit,
   mascotWindowFit,
+  physicalRectOf,
 } from "./mascotWindowFit.js";
 export type {
   CreateMascotWindowFitOptions,
   LogicalPoint,
+  MascotArcPosition,
   MascotFitState,
   MascotFitWindowSurface,
+  MascotPin,
+  MascotWindowFitApplied,
   MascotWindowFitConfig,
   MascotWindowFitController,
+  MascotWindowFitControllerResult,
+  MascotWindowFitDeferred,
   MascotWindowFitInput,
   MascotWindowFitResult,
   MascotWindowFitSuccess,
   MascotWindowFitViolation,
 } from "./mascotWindowFit.js";
+export { createTauriMascotFitWindow } from "./mascotWindowFitTauri.js";
+export type { TauriMascotWindow } from "./mascotWindowFitTauri.js";
 export { sanitizeMenuIconSvg, sanitizeMenuIconToDataUrl } from "./iconSanitize.js";
 export type { MenuStaggerSpec } from "./menuAnimation.js";
 export { getTotalAnimationDuration } from "./menuAnimation.js";

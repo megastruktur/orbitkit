@@ -17,12 +17,13 @@
  * every later fit keeps the anchor bit-exact (regression-tested).
  *
  * Contract (the invariants hosts need):
- *  (a) the mascot's SCREEN rect is identical before and after a fit; when a
- *      work-area clamp forces a displacement (edge fit), the controller
- *      keeps the INTENT anchor and the next fit RESTORES the mascot to it —
- *      closing the menu returns the mascot to where it was opened, even at
- *      the screen edge (the clamped state itself is displaced by
- *      construction, reported via `clamped: true`);
+ *  (a) the mascot's SCREEN rect is identical before and after a fit — with
+ *      the union clamp the mascot does not move at work-area edges at all:
+ *      transparent window margins may extend past the screen, and only when
+ *      the VISIBLE content union itself would be cut does the position
+ *      shift by that minimal overflow (`clamped: true`); the controller
+ *      keeps the INTENT anchor in that case and the next fit restores the
+ *      mascot to it (close returns the mascot to where it was opened);
  *  (b) the state union of the VISIBLE content is fully contained in the
  *      fitted window (overflow <= 0 per side).
  *
@@ -121,7 +122,9 @@ export interface MascotWindowFitSuccess {
   /** Clipping per side, device px: window minus union on left/top, union
    * minus window on right/bottom. <= 0 when contained (negative = margin). */
   overflow: { left: number; top: number; right: number; bottom: number };
-  /** True when the work-area clamp displaced the window from the ideal. */
+  /** True when the VISIBLE content union did not fit the work area and the
+   * window position was shifted minimally (the mascot moves only by the
+   * visible overflow, never by transparent margins). */
   clamped: boolean;
   /** Round-trip sizes: logical window size the view should set in CSS. */
   windowLogical: { width: number; height: number };
@@ -376,23 +379,36 @@ export function mascotWindowFit(
           ? { x: width - M, y: (height - M) / 2 }
           : { x: 0, y: (height - M) / 2 };
 
-  // Ideal window position keeps the mascot's screen position exactly; a
-  // work-area clamp moves the window (the mascot rides along and yields to
-  // the edge like any OS window — never clipped: the pin edge is the
-  // mascot's edge by construction). With an explicit `anchor` the fit aims
-  // at the INTENT position (anchor restoration after a clamped yield);
-  // without one it keeps the CURRENT rendered position. The first fit may
-  // round the write by <= 0.5 device px when it normalizes an off-parity
-  // host window.
+  // Ideal window position keeps the mascot's screen position exactly. With
+  // an explicit `anchor` the fit aims at the INTENT position (restoration
+  // after a content clamp); without one it keeps the CURRENT rendered
+  // position. The first fit may round the write by <= 0.5 device px when it
+  // normalizes an off-parity host window.
+  //
+  // Work-area clamp applies to the VISIBLE CONTENT UNION, not to the whole
+  // window rect: transparent padding may extend past the screen edge (the OS
+  // allows it, nothing is rendered there), so the mascot never moves merely
+  // because the window grew. Only when the union itself would be cut does
+  // the position shift minimally — reported via `clamped: true`.
   const aim: PhysicalPoint = input.anchor ?? g;
   const idealX = aim.x - pinLocal.x;
   const idealY = aim.y - pinLocal.y;
-  const cx = Math.round(
-    clampRange(idealX, width, input.workArea.x, input.workArea.width),
-  );
-  const cy = Math.round(
-    clampRange(idealY, height, input.workArea.y, input.workArea.height),
-  );
+  // Round the ideal position once (first-fit normalization of an
+  // off-parity/fractional host window, <= 0.5 device px), then clamp the
+  // VISIBLE content union (unpadded extents — transparent padding may
+  // extend past the screen) from the ROUNDED base so containment of what
+  // the user actually sees stays exact.
+  const baseX = Math.round(idealX);
+  const baseY = Math.round(idealY);
+  const visW = maxX - minX;
+  const visH = maxY - minY;
+  const visX = baseX + pinLocal.x + minX;
+  const visY = baseY + pinLocal.y + minY;
+  const sx = clampRange(visX, visW, input.workArea.x, input.workArea.width) - visX;
+  const sy = clampRange(visY, visH, input.workArea.y, input.workArea.height) - visY;
+  const cx = baseX + sx;
+  const cy = baseY + sy;
+  const clamped = sx !== 0 || sy !== 0;
 
   const window: PhysicalRect = { x: cx, y: cy, width, height };
   const mascotScreen: PhysicalRect = {
@@ -422,7 +438,7 @@ export function mascotWindowFit(
       right: contentUnion.x + contentUnion.width - (window.x + width),
       bottom: contentUnion.y + contentUnion.height - (window.y + height),
     },
-    clamped: cx !== Math.round(idealX) || cy !== Math.round(idealY),
+    clamped,
     windowLogical: {
       width: width / scale,
       height: height / scale,
@@ -472,10 +488,13 @@ export interface CreateMascotWindowFitOptions {
 }
 
 /** The client-area pair this controller expects to see once its write is
- * ACKed (device px) — cleared as soon as the reads confirm it. */
+ * ACKed (device px), plus the anchor bookkeeping the operation must
+ * complete on ACK — identical for immediate and delayed ACKs. */
 interface PendingWrite {
   pos: PhysicalPoint;
   size: { width: number; height: number };
+  intentAfter: PhysicalPoint;
+  expectedAfter: PhysicalPoint;
 }
 
 export interface MascotWindowFitApplied {
@@ -531,11 +550,13 @@ const sameSize = (
  *     requested pair within the budget. ACK → success (applied == requested,
  *     verified). Anything else → DEFER (`geometry-unconfirmed`); a success
  *     is only ever returned for a VERIFIED write.
- *  5. Anchor restoration: when the fit clamped at a work-area edge
- *     (`clamped: true`), the intent stays at the pre-clamp anchor and the
- *     next non-clamped fit restores the mascot to it — close returns the
- *     mascot to where it was opened, even at the screen edge (captain
- *     checklist item 2).
+ *  5. Anchor restoration: when the fit's VISIBLE content union did not fit
+ *     the work area (`clamped: true`), the intent stays at the pre-clamp
+ *     anchor and the next fit restores the mascot to it — close returns the
+ *     mascot to where it was opened even in that rare case (captain
+ *     checklist item 2). With the union-clamp policy the mascot itself no
+ *     longer moves at work-area edges: transparent margins may extend past
+ *     the screen, only the visible content is kept inside.
  */
 export function createMascotWindowFit(
   options: CreateMascotWindowFitOptions,
@@ -576,6 +597,11 @@ export function createMascotWindowFit(
         if (!confirmed) {
           return { ok: false, reason: "geometry-unconfirmed" };
         }
+        // Delayed ACK: complete the SAME operation's bookkeeping as an
+        // immediate ACK would — otherwise the clamped transition lands in
+        // the external-change check below and clobbers the intent.
+        intent = { ...pending.intentAfter };
+        expected = { ...pending.expectedAfter };
         pending = null; // ACKed: the operation is complete
       }
 
@@ -648,12 +674,26 @@ export function createMascotWindowFit(
         y: target.y - offset.y,
       });
       // Pending tracks the expected CLIENT pair (the reads are client
-      // area); the OUTER write is target − shadow offset.
-      pending = { pos: { x: target.x, y: target.y }, size: target };
+      // area); the OUTER write is target − shadow offset. It also carries
+      // the operation's anchor bookkeeping so a DELAYED ACK completes the
+      // same operation as an immediate one (review finding: the delayed
+      // path used to skip the expected/intent update and misread the
+      // clamped transition as an external drag).
+      const intentAfter = result.clamped
+        ? { x: intent.x, y: intent.y } // yielded: keep the restoration target
+        : { x: result.mascotScreen.x, y: result.mascotScreen.y };
+      const operation: PendingWrite = {
+        pos: { x: target.x, y: target.y },
+        size: target,
+        intentAfter,
+        expectedAfter: { x: result.mascotScreen.x, y: result.mascotScreen.y },
+      };
+      pending = operation;
 
       // 5. Verify: reads must reach the requested pair within the budget.
       // Anything else defers — a success is only returned for a VERIFIED
-      // write, and the unconfirmed target stays pending for the next fit.
+      // write, and the unconfirmed target (with its bookkeeping) stays
+      // pending for the next fit.
       let acked = false;
       for (let i = 0; i < confirmAttempts; i++) {
         const r = await readOnce();
@@ -665,13 +705,10 @@ export function createMascotWindowFit(
       if (!acked) {
         return { ok: false, reason: "geometry-unconfirmed" };
       }
+      // ACK (immediate or delayed): complete THIS operation's bookkeeping.
       pending = null;
-      expected = { x: result.mascotScreen.x, y: result.mascotScreen.y };
-      // A clamped fit yielded to the edge: keep the intent anchor so the
-      // next fit restores the mascot (close returns to the open point).
-      if (!result.clamped) {
-        intent = { x: result.mascotScreen.x, y: result.mascotScreen.y };
-      }
+      intent = { ...operation.intentAfter };
+      expected = { ...operation.expectedAfter };
       return {
         ...result,
         applied: {

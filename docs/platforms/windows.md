@@ -154,13 +154,14 @@ starter-side implementation, not a library service:
 
 Both model and controller hold the two invariants hosts need: the mascot's
 applied device anchor is stable across state changes, and the visible
-content union is fully contained in the applied window. Anchor policy: the
-controller remembers the INTENT anchor; a fit clamped at a work-area edge
-yields visually (`clamped: true`) and keeps the intent, so the next fit
-RESTORES the mascot to it — closing the menu returns the mascot to where it
-was opened, even at the screen edge (the open state itself is displaced by
-the clamp by construction; a user drag between fits rebases the intent).
-The pin side follows the arc side — arc `top` pins the
+content union is fully contained in the applied window AND in the monitor
+work area. Anchor policy: the work-area clamp applies to the VISIBLE
+content union, not to the window rect — transparent margins may extend
+past the screen edge, so the mascot does not move when the menu opens at a
+screen edge; only when the visible union itself would be cut does the
+position shift by that minimal overflow (`clamped: true`), the controller
+keeps the INTENT anchor for that case, and the next fit restores the
+mascot to it. The pin side follows the arc side — arc `top` pins the
 mascot bottom-centre, arc `bottom` pins it top-centre, arc `left` pins it
 right-centre, arc `right` pins it left-centre — so the window always grows
 AWAY from the mascot (the left-side Transcripter arc now fits; mirror the CSS

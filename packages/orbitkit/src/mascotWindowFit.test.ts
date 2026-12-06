@@ -75,7 +75,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     }
   });
 
-  it("yields to the work-area edge by the clamp delta only", () => {
+  it("yields to the work-area edge by the visible-overflow delta only", () => {
     const input = {
       ...BASE,
       workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -86,13 +86,15 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     if (!closed.ok || !open.ok) return expect.unreachable();
 
     expect(closed.clamped).toBe(false);
-    // Ideal open rect (562, 362) overflows 800 wide by 14; the clamp shifts
-    // the window by exactly that and reports `clamped: true`. The
-    // controller keeps the intent anchor, so the NEXT fit restores the
-    // mascot (see the controller regression suite: 640 -> 626 -> 640).
+    // Ideal open rect (562, 362) puts the VISIBLE arc 6px past the 800px
+    // work area; the shift is exactly that overflow (transparent margins
+    // may hang off-screen — the mascot moves by the visible delta only,
+    // far less than the old window-rect clamp's 14px).
     expect(open.clamped).toBe(true);
-    expect(open.window).toEqual({ x: 548, y: 362, width: 252, height: 234 });
-    expect(open.mascotScreen).toEqual({ x: 626, y: 500, width: 96, height: 96 });
+    expect(open.window).toEqual({ x: 556, y: 362, width: 252, height: 234 });
+    expect(open.mascotScreen).toEqual({ x: 634, y: 500, width: 96, height: 96 });
+    // The visible union stays inside the work area.
+    expect(open.contentUnion.x + open.contentUnion.width).toBeLessThanOrEqual(800);
   });
 
   it("refuses content that extends past the mascot's pin edge", () => {

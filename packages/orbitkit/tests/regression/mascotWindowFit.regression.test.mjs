@@ -263,11 +263,11 @@ test("external drag after a successful fit is accepted, controller keeps working
   assert.equal(again.ok, true, "controller broken after drag recovery");
 });
 
-test("edge clamp yields visually and RESTORES the anchor on close", async () => {
-  // Captain checklist item 2: closing the menu returns the mascot to where
-  // it was opened — even at the screen edge. The open fit clamps (the
-  // mascot yields to the edge, `clamped: true`), the close fit restores the
-  // intent anchor: 640 -> 626 -> 640 (was 640 -> 626 -> 626).
+test("edge: mascot stays put except the visible-overflow minimum; close restores", async () => {
+  // Captain checklist items 1+2+4 at the screen edge: opening keeps the
+  // mascot ON ITS SPOT except for the minimal shift needed to keep the
+  // VISIBLE arc on-screen (transparent margins may hang off-screen), and
+  // closing restores the intent anchor exactly.
   const surface = makeSurface({
     scale: 1,
     workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -281,14 +281,19 @@ test("edge clamp yields visually and RESTORES the anchor on close", async () => 
   assert.equal(closed1.ok, true);
   assert.equal(open.ok, true);
   assert.equal(closed2.ok, true);
-  assert.equal(open.clamped, true);
+
   assert.equal(appliedMascot(closed1).x, 640);
-  assert.equal(appliedMascot(open).x, 626, "open fit did not yield to the edge");
-  assert.equal(
-    appliedMascot(closed2).x,
-    640,
-    "close fit did not restore the intent anchor",
+  // Visible arc overflows the 800px work area by 6px at this spot; the
+  // mascot shifts by exactly that (was: -14 with the old window clamp).
+  assert.equal(open.clamped, true);
+  assert.equal(appliedMascot(open).x, 634);
+  // The VISIBLE union (contentUnion) stays inside the work area.
+  assert.ok(
+    open.contentUnion.x + open.contentUnion.width <= 800,
+    "visible union clipped at the right edge",
   );
+  // Close restores the intent anchor exactly.
+  assert.equal(appliedMascot(closed2).x, 640, "close did not restore the anchor");
   assert.deepEqual(closed2.window, closed1.window);
 });
 
@@ -491,4 +496,57 @@ test("torn reads defer: no setters called", async () => {
   const result = await controller.fit("collapsed");
   assert.equal(result.ok, false, "expected a deferral while reads keep changing");
   assert.equal(surface.calls.length, 0, "deferred fit must not write");
+});
+
+test("combined: edge open + delayed size keeps the intent through the delayed ACK", async () => {
+  // Review probe r6: success collapsed, then open with immediate move and
+  // delayed size, then closed. The delayed ACK must complete the open
+  // operation's bookkeeping, or the clamped transition is misread as a drag
+  // and the intent is lost (was 640 -> 626 -> 626). Anchors:
+  // 640 -> 634 (visible-only shift) -> 640.
+  let pos = { x: 540, y: 300 };
+  let size = { width: 296, height: 296 };
+  let hold = false;
+  let queued = null;
+  const surface = {
+    async innerPosition() {
+      return { ...pos };
+    },
+    async outerPosition() {
+      return { ...pos };
+    },
+    async innerSize() {
+      return { ...size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      if (hold) queued = { ...s };
+      else size = { ...s };
+    },
+    async setPosition(p) {
+      pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({ window: surface, config: CONFIG });
+
+  const closed1 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  assert.equal(appliedMascot(closed1).x, 640);
+
+  hold = true; // the open size applies late
+  const open = await controller.fit("open");
+  assert.deepEqual(open, { ok: false, reason: "geometry-unconfirmed" });
+  size = { ...queued }; // delayed size lands
+  hold = false;
+
+  const closed2 = await controller.fit("collapsed");
+  assert.equal(closed2.ok, true, `closed after delayed ACK failed: ${JSON.stringify(closed2)}`);
+  // The open op's intent (640) survived the delayed ACK; close restores it.
+  assert.equal(appliedMascot(closed2).x, 640, "intent lost through the delayed ACK");
+  assert.deepEqual(closed2.window, closed1.window);
 });

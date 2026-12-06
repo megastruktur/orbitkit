@@ -120,28 +120,35 @@ starter-side implementation, not a library service:
   re-show, sized for the open menu).
 
 **Library API (MEGA-245).** The per-state fit is published as a trio in
-`@orbitkit/ui`:
+`@orbitkit/ui` (Unreleased — not in any published version yet):
 
-- `mascotWindowFit` — the pure model: bottom/top/left/right pin derived from
-  the K7 arc side, arc union computed from the config (no DOM measurement),
-  logical math with outward-rounded physical output.
+- `mascotWindowFit` — the pure model: device-px (physical) integer math;
+  bottom/top/left/right pin derived from the K7 arc side; arc union computed
+  from the config (no DOM measurement). The fitted size keeps device-px
+  parity on the centred axis (`W ≡ M_r (mod 2)`), so every centred pin lands
+  on an exact device pixel: the first fit may normalize an off-parity host
+  window by up to 0.5 device px, and every later fit preserves the mascot's
+  device anchor bit-exact.
 - `createMascotWindowFit` — the controller over an injected window surface.
-  It orders every fit as: confirm the previous apply is ACKed by the reads →
-  sample geometry until two consecutive reads agree → fit → write
-  `setSize` then `setPosition` with the client→outer shadow offset
-  compensated (`outer = target_client − (inner − outer)`) → read back the
-  applied geometry. If the window manager adjusted the request, it re-fits
-  FROM the applied rect (convergence); if reads keep changing or the
-  previous apply is unconfirmed, it DEFERS with
-  `{ok:false, reason:"geometry-unconfirmed" | "geometry-unstable"}` and
-  never anchors on the unconfirmed pair.
+  Write lifecycle, per the review contract: an unconfirmed write must be
+  ACKed by the reads before anything else runs; two agreeing reads are
+  required; the fit writes `setSize` then `setPosition` with the client→outer
+  shadow offset compensated (`outer = target_client − (inner − outer)`);
+  the write is then verified by reading back. Reads that settle on a stable
+  different value are an external change (drag / DPI / WM clamp): the
+  controller accepts the new base and re-fits from it (one rebase per call —
+  writes are bounded at two, and the unverified operation stays pending).
+  Reads that keep changing defer the call
+  (`{ok:false, reason:"geometry-unconfirmed" | "geometry-unstable"}`); a
+  success is only ever returned for a VERIFIED write, never describing an
+  unverified rect.
 - `createTauriMascotFitWindow` — the ready Tauri adapter: wraps the real
   `Window` in explicit `PhysicalSize`/`PhysicalPosition` writes (plain
   objects serialize to garbage through the runtime) and supplies the outer
   frame for the compensation.
 
 Both model and controller hold the two invariants hosts need: the mascot's
-applied screen rect is identical across state changes unless a work-area
+applied device anchor is identical across state changes unless a work-area
 clamp displaces the window, and the visible content union is fully contained
 in the applied window. The pin side follows the arc side — arc `top` pins the
 mascot bottom-centre, arc `bottom` pins it top-centre, arc `left` pins it
@@ -203,8 +210,9 @@ remains a hypothesis: either it drives the mascot through the plugin's fixed-siz
 `show_overlay` path without a starter-style per-state controller, and/or it bundles an
 OrbitKit older than 0.4.0. The required setup, in order:
 
-1. Use OrbitKit `>= 0.4.0` (MEGA-240 landed in 0.4.0).
-2. Enable the flag in the OrbitKit config:
+1. Use OrbitKit with the fit API — it is **Unreleased** as of this document
+   (merged on the MEGA-245 branch; not in any published `0.4.x` package).
+   Enable the flag in the OrbitKit config:
 
 ```json
 {
@@ -218,11 +226,12 @@ OrbitKit older than 0.4.0. The required setup, in order:
 }
 ```
 
-3. Drive the window with the library's per-state fit controller —
+2. Drive the window with the library's per-state fit controller —
    `createMascotWindowFit` over `createTauriMascotFitWindow` (MEGA-245; see
    [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)).
    Hand-rolling a fit from DOM measurement instead reproduces the drift/clip
-   failures documented in section 5.2.
+   failures documented in section 5.2. Queue `fit(...)` on the menu
+   open/close hooks.
 
 ```ts
 import { getCurrentWindow } from "@tauri-apps/api/window";

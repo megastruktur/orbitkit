@@ -10,11 +10,9 @@ export type { AnchorRect, MenuOrigin } from "./geometry.js";
 export {
   createMascotWindowFit,
   mascotWindowFit,
-  physicalRectOf,
 } from "./mascotWindowFit.js";
 export type {
   CreateMascotWindowFitOptions,
-  LogicalPoint,
   MascotArcPosition,
   MascotFitState,
   MascotFitWindowSurface,

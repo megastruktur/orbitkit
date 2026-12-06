@@ -1,10 +1,10 @@
 // MEGA-245 C3 unit tests: the pure per-state fit model across the four K7
-// arc-anchor pins, the refusal rule, physical rounding, and the two
+// arc-anchor pins, the refusal rule, the device-px parity anchor, and the two
 // primitives that must NOT be confused with a per-state fit. The applied
 // controller-level regression (feedback surface, shadow offsets, torn reads,
-// node --test entrypoint) lives in tests/regression/.
+// drag recovery, node --test entrypoint) lives in tests/regression/.
 import { describe, expect, it } from "vitest";
-import { fitWindow, type LogicalRect } from "./windowFit";
+import { fitWindow } from "./windowFit";
 import { mascotWindowFit } from "./mascotWindowFit";
 
 const BASE = {
@@ -23,7 +23,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     const input = { ...BASE, state: "collapsed" as const };
     const closed1 = mascotWindowFit(input);
     const open = mascotWindowFit({ ...input, state: "open" });
-    const closed2 = mascotWindowFit(input);
+    const closed2 = mascotWindowFit({ ...input, window: open.ok ? open.window : input.window });
 
     expect(closed1.ok).toBe(true);
     expect(open.ok).toBe(true);
@@ -43,49 +43,36 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     }
   });
 
-  it("keeps logical results and physical containment at scale 1.5", () => {
+  it("first cycle at scale 1.5 is EXACT (device-px parity anchor)", () => {
+    // The reviewer probe scenario: odd client window, fractional pin.
     const input = {
       ...BASE,
       scale: 1.5,
-      window: { x: 100.5, y: 100.25, width: 296, height: 296 },
+      menuPad: 4,
+      radius: 61,
+      window: { x: 301, y: 301, width: 339, height: 339 },
     };
-    const closed = mascotWindowFit({ ...input, state: "collapsed" });
+    const closed1 = mascotWindowFit({ ...input, state: "collapsed" });
     const open = mascotWindowFit({ ...input, state: "open" });
-    if (!closed.ok || !open.ok) return expect.unreachable();
+    if (!closed1.ok || !open.ok) return expect.unreachable();
 
-    expect(closed.window).toEqual({
-      x: 192.5,
-      y: 292.25,
-      width: 112,
-      height: 104,
-    });
-    // Outward rounding: 288.75 -> floor 288; 456.75 -> ceil 457.
-    expect(closed.windowPhysical).toEqual({
-      x: 288,
-      y: 438,
-      width: 169,
-      height: 157,
-    });
-    for (const fit of [closed, open]) {
-      const s = 1.5;
-      const c = fit.contentUnion;
-      const contentPhys = {
-        x: Math.floor(c.x * s),
-        y: Math.floor(c.y * s),
-        width: Math.ceil((c.x + c.width) * s) - Math.floor(c.x * s),
-        height: Math.ceil((c.y + c.height) * s) - Math.floor(c.y * s),
-      };
-      const win = fit.windowPhysical;
-      expect(contentPhys.x).toBeGreaterThanOrEqual(win.x);
-      expect(contentPhys.y).toBeGreaterThanOrEqual(win.y);
-      expect(contentPhys.x + contentPhys.width).toBeLessThanOrEqual(
-        win.x + win.width,
-      );
-      expect(contentPhys.y + contentPhys.height).toBeLessThanOrEqual(
-        win.y + win.height,
-      );
+    // M_r = 144; the 339-wide window has a fractional (97.5 px) pin, so the
+    // first write normalizes it (Math.round of the ideal position).
+    expect(closed1.window).toEqual({ x: 393, y: 490, width: 156, height: 150 });
+    expect(closed1.mascotScreen).toEqual({ x: 399, y: 496, width: 144, height: 144 });
+    // Parity keeps every centred pin on an exact device pixel: the open fit
+    // from the APPLIED closed geometry preserves the anchor exactly.
+    expect(open.window).toEqual({ x: 340, y: 347, width: 262, height: 293 });
+    expect(open.mascotScreen).toEqual(closed1.mascotScreen);
+    const closed2 = mascotWindowFit({ ...input, state: "collapsed", window: open.window });
+    if (!closed2.ok) return expect.unreachable();
+    expect(closed2.window).toEqual(closed1.window);
+    expect(closed2.mascotScreen).toEqual(closed1.mascotScreen);
+    for (const fit of [closed1, open, closed2]) {
+      for (const side of ["left", "top", "right", "bottom"] as const) {
+        expect(fit.overflow[side]).toBeLessThanOrEqual(0);
+      }
     }
-    expect(open.mascotScreen).toEqual(closed.mascotScreen);
   });
 
   it("yields to the work-area edge by the clamp delta only", () => {
@@ -109,7 +96,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
 
   it("refuses content that extends past the mascot's pin edge", () => {
     // Bottom pin: transient content below the mascot's bottom line
-    // (mascot spans window-local y 200..296 in BASE).
+    // (mascot spans window-local y 200..296 in BASE, device px).
     const extra = mascotWindowFit({
       ...BASE,
       state: "collapsed",
@@ -137,7 +124,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
   });
 
   it("grows the collapsed window for visible transient content", () => {
-    // Badge beside the mascot (window-local coords; mascot spans
+    // Badge beside the mascot (window-local device px; mascot spans
     // x 100..196, y 200..296 in the BASE window).
     const fit = mascotWindowFit({
       ...BASE,
@@ -167,16 +154,14 @@ describe("mascotWindowFit: side arcs pin horizontally (MEGA-245 C1)", () => {
     if (!closed.ok || !open.ok) return expect.unreachable();
 
     expect(open.pin).toBe("right");
-    expect(open.pinLocal).toEqual({
-      x: open.window.width - 96,
-      y: (open.window.height - 96) / 2,
-    });
+    expect(open.pinLocal).toEqual({ x: open.window.width - 96, y: (open.window.height - 96) / 2 });
     expect(open.mascotScreen).toEqual(closed.mascotScreen);
     expect(open.window.x).toBeLessThan(closed.window.x);
     expect(open.window.width).toBeGreaterThan(closed.window.width);
-    for (const side of ["left", "top", "right", "bottom"] as const) {
-      expect(open.overflow[side]).toBeLessThanOrEqual(0);
-      expect(closed.overflow[side]).toBeLessThanOrEqual(0);
+    for (const fit of [closed, open]) {
+      for (const side of ["left", "top", "right", "bottom"] as const) {
+        expect(fit.overflow[side]).toBeLessThanOrEqual(0);
+      }
     }
   });
 
@@ -239,27 +224,20 @@ describe("anti-pattern regression: centered layout + DOM-union refit (MEGA-248)"
   const ANGLES = [90, 180, 270]; // K3: bottom / left / top
   const OVERLAY_SQUARE = Math.max(M, 2 * (RADIUS + ITEM)) + 16;
 
-  function layout(w: number, h: number, menuOpen: boolean): LogicalRect[] {
-    const rects: LogicalRect[] = [
-      { x: (w - M) / 2, y: (h - M) / 2, width: M, height: M },
-    ];
+  function layout(w: number, h: number, menuOpen: boolean) {
+    const rects = [{ x: (w - M) / 2, y: (h - M) / 2, width: M, height: M }];
     if (menuOpen) {
       for (const a of ANGLES) {
         const rad = (a * Math.PI) / 180;
         const cx = w / 2 + RADIUS * Math.cos(rad);
         const cy = h / 2 + RADIUS * Math.sin(rad);
-        rects.push({
-          x: cx - ITEM / 2,
-          y: cy - ITEM / 2,
-          width: ITEM,
-          height: ITEM,
-        });
+        rects.push({ x: cx - ITEM / 2, y: cy - ITEM / 2, width: ITEM, height: ITEM });
       }
     }
     return rects;
   }
 
-  function unionContains(rects: LogicalRect[], w: number, h: number) {
+  function unionContains(rects: { x: number; y: number; width: number; height: number }[], w: number, h: number) {
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -272,10 +250,7 @@ describe("anti-pattern regression: centered layout + DOM-union refit (MEGA-248)"
     }
     return {
       contained:
-        minX >= -0.001 &&
-        minY >= -0.001 &&
-        maxX <= w + 0.001 &&
-        maxY <= h + 0.001,
+        minX >= -0.001 && minY >= -0.001 && maxX <= w + 0.001 && maxY <= h + 0.001,
       overflowLeft: Math.round(-minX),
     };
   }

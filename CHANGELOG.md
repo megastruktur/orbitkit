@@ -15,16 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `createMascotWindowFit` / `createTauriMascotFitWindow` (MEGA-245): the MEGA-240 starter
   model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
   the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
-  right-centre pin, …), so the window always grows away from the mascot. The controller
-  compensates the tao client→outer shadow offset on every write, verifies the applied
-  geometry by reading it back (re-fitting from the applied rect when the window manager
-  adjusted it) and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of
-  anchoring on torn or unconfirmed reads. Unions extending past the pin edge are refused
+  right-centre pin, …), so the window always grows away from the mascot. Device-px
+  integer math with size parity keeps every centred pin on an exact device pixel — the
+  mascot's anchor survives closed→open→closed bit-exact from the first cycle. The
+  controller compensates the tao client→outer shadow offset on every write, verifies
+  each write by reading back, accepts external drag/DPI changes by refitting from the
+  observed base (one rebase per call), and defers (`geometry-unconfirmed` /
+  `geometry-unstable`) instead of anchoring on torn/unconfirmed reads — a success is
+  only returned for a verified write. Unions extending past the pin edge are refused
   (`union-extends-past-pin`). Regression suites: vitest unit invariants plus a
   `node --test` applied-cycle entrypoint (`pnpm --filter @orbitkit/ui test:node`) covering
-  scale 1.0/1.5, shadow offsets, edge clamp, side arcs and delayed reads, and pinning the
-  centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc clipping) that
-  motivated the API.
+  scale 1.0/1.5, shadow offsets, edge clamp, side arcs, drag recovery, stale-frozen and
+  torn reads, and pinning the centered-layout anti-pattern (mascot drift 88→60→31 px,
+  25 px arc clipping) that motivated the API.
 
 ## [0.4.0] — 2026-12-06
 

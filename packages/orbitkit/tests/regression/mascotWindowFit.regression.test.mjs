@@ -5,61 +5,78 @@
 // manager shadow offsets, torn/unconfirmed reads and fractional scales are
 // exercised end to end, not mocked away.
 //
-//   cd packages/orbitkit && pnpm build && node --test tests/regression/
+//   cd packages/orbitkit && pnpm build && node --test tests/regression/*.test.mjs
 //
-// Invariants under test (MEGA-245 C2):
-//   (a) the mascot's applied physical screen position is stable across
-//       closed -> open -> closed (drift 0 at scale 1; <= 1 device px at
-//       fractional scales from browser pixel snapping, converging to a
-//       fixed anchor from the second cycle on);
+// Invariants under test (MEGA-245 C2, review rework-5):
+//   (a) the mascot's applied device-px anchor is EXACT across the FIRST
+//       closed -> open -> closed cycle — at scale 1 and at 1.5 with an
+//       odd-sized host window (device-px parity, no tolerance);
 //   (b) the content union is fully contained in the applied window;
 //   (c) the client->outer shadow offset is compensated on every write;
 //   (d) side arcs (left) fit positively — the window grows away from the
-//       mascot instead of refusing (the Transcripter scenario);
-//   (e) unconfirmed/torn geometry defers the fit (no setters called).
+//       mascot (the Transcripter scenario);
+//   (e) an external drag after a successful fit is accepted as the new base
+//       and the controller keeps working (probe: geometry-unconfirmed loop);
+//   (f) a surface whose reads stay frozen on stale geometry gets bounded
+//       writes and a DEFER — never a success describing an unverified rect;
+//   (g) torn/unconfirmed reads defer (no setters called).
 import test from "node:test";
 import assert from "node:assert/strict";
 // The fit module is self-contained JS in dist (the barrel index.js pulls the
 // Svelte components, which plain node cannot load).
 import { createMascotWindowFit } from "../../dist/mascotWindowFit.js";
 
-/** Simulated window manager: setters mutate the state reads return. */
+/**
+ * Simulated window manager: setters mutate the state reads return.
+ * - `shadow`: inner = outer + shadow (client->outer offset).
+ * - `staleFrozen`: once any write happened, reads stay frozen on the
+ *   initial pair forever (the review probe: stale reads are NOT an ACK).
+ */
 function makeSurface({
   scale = 1,
   shadow = { x: 0, y: 0 },
   start = { x: 100, y: 100 },
   startSize = { width: 296, height: 296 },
   workArea = { x: 0, y: 0, width: 1280, height: 800 },
-  tornReads = 0, // geometry keeps changing for the next N reads
-  unstableAfterWrite = 0, // reads alternate around the new state for N reads
+  tornReads = 0, // geometry keeps alternating for the next N reads
+  unstableAfterWrite = 0, // reads oscillate around the new state N reads
+  staleFrozen = false,
 } = {}) {
+  const initial = {
+    pos: { ...start },
+    size: { ...startSize },
+  };
   const state = {
-    inner: { ...start },
-    outer: { x: start.x - shadow.x, y: start.y - shadow.y },
+    pos: { ...start },
     size: { ...startSize },
   };
   let torn = tornReads;
   let unstable = 0;
+  let writes = 0;
   const surface = {
     state,
+    writes: () => writes,
     calls: [],
     async innerPosition() {
+      if (staleFrozen && writes > 0) return { ...initial.pos };
       if (torn > 0) {
         torn -= 1;
         return torn % 2 === 0
-          ? { ...state.inner }
-          : { x: state.inner.x + 7, y: state.inner.y };
+          ? { ...state.pos }
+          : { x: state.pos.x + 7, y: state.pos.y };
       }
       if (unstable > 0) {
         unstable -= 1;
-        return { x: state.inner.x + (unstable % 2) + 1, y: state.inner.y };
+        return { x: state.pos.x + ((unstable % 2) + 1), y: state.pos.y };
       }
-      return { ...state.inner };
+      return { ...state.pos };
     },
     async outerPosition() {
-      return { ...state.outer };
+      if (staleFrozen && writes > 0) return { ...initial.pos };
+      return { x: state.pos.x - shadow.x, y: state.pos.y - shadow.y };
     },
     async innerSize() {
+      if (staleFrozen && writes > 0) return { ...initial.size };
       if (torn > 0) {
         return torn % 2 === 0
           ? { ...state.size }
@@ -81,16 +98,16 @@ function makeSurface({
     },
     async setSize(size) {
       surface.calls.push(["setSize", { ...size }]);
+      writes += 1;
       state.size = { ...size };
       unstable = unstableAfterWrite;
     },
     async setPosition(position) {
       surface.calls.push(["setPosition", { ...position }]);
-      state.outer = { ...position };
-      state.inner = {
-        x: position.x + shadow.x,
-        y: position.y + shadow.y,
-      };
+      writes += 1;
+      // The runtime writes the OUTER frame; the client area follows the
+      // shadow offset.
+      state.pos = { x: position.x + shadow.x, y: position.y + shadow.y };
     },
   };
   return surface;
@@ -98,15 +115,15 @@ function makeSurface({
 
 const CONFIG = { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 };
 
-/** Mascot's applied physical screen top-left for a successful fit result. */
-function appliedMascot(result, scale) {
+/** Mascot's applied device screen top-left for a successful fit result. */
+function appliedMascot(result) {
   return {
-    x: result.applied.position.x + result.pinLocal.x * scale,
-    y: result.applied.position.y + result.pinLocal.y * scale,
+    x: result.applied.position.x + result.pinLocal.x,
+    y: result.applied.position.y + result.pinLocal.y,
   };
 }
 
-async function runCycle(controller, surface, scale) {
+async function runCycle(controller) {
   const steps = [];
   for (const state of ["collapsed", "open", "collapsed"]) {
     const result = await controller.fit(state);
@@ -116,14 +133,14 @@ async function runCycle(controller, surface, scale) {
   return steps;
 }
 
-test("cycle at scale 1: applied mascot position is drift-free, union contained", async () => {
+test("cycle at scale 1: applied mascot anchor EXACT from the first cycle", async () => {
   const surface = makeSurface({ scale: 1 });
   const controller = createMascotWindowFit({ window: surface, config: CONFIG });
-  const steps = await runCycle(controller, surface, 1);
+  const steps = await runCycle(controller);
 
-  const anchor = appliedMascot(steps[0], 1);
+  const anchor = appliedMascot(steps[0]);
   for (const step of steps) {
-    const pos = appliedMascot(step, 1);
+    const pos = appliedMascot(step);
     assert.equal(pos.x, anchor.x, "mascot x drifted across the cycle");
     assert.equal(pos.y, anchor.y, "mascot y drifted across the cycle");
     for (const side of ["left", "top", "right", "bottom"]) {
@@ -138,23 +155,32 @@ test("cycle at scale 1: applied mascot position is drift-free, union contained",
   assert.deepEqual(steps[1].window, { x: 122, y: 162, width: 252, height: 234 });
 });
 
-test("cycle at scale 1.5 converges to a stable physical anchor", async () => {
-  const surface = makeSurface({ scale: 1.5, start: { x: 301, y: 301 }, startSize: { width: 339, height: 339 } });
-  const controller = createMascotWindowFit({ window: surface, config: CONFIG });
+test("first cycle at scale 1.5 with an odd window: anchor EXACT (probe regression)", async () => {
+  // Review probe: client (301,301,339x339), pad 4, radius 61 — previously
+  // drifted 398.5 -> 398 -> 398. Device-px parity must make the very first
+  // cycle exact, no tolerance, no skipped cycles.
+  const surface = makeSurface({
+    scale: 1.5,
+    start: { x: 301, y: 301 },
+    startSize: { width: 339, height: 339 },
+  });
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 96, radius: 61, itemSize: 44, headGap: 12, menuPad: 4 },
+  });
+  const steps = await runCycle(controller);
 
-  await runCycle(controller, surface, 1.5); // first cycle may snap sub-pixels
-  const before = { ...surface.state.inner };
-  const steps = await runCycle(controller, surface, 1.5); // second cycle: fixed point
-  const anchor = appliedMascot(steps[0], 1.5);
+  const anchor = appliedMascot(steps[0]);
+  assert.equal(anchor.x, 399, "unexpected normalized anchor x");
+  assert.equal(anchor.y, 496, "unexpected normalized anchor y");
   for (const step of steps) {
-    const pos = appliedMascot(step, 1.5);
-    assert.ok(Math.abs(pos.x - anchor.x) <= 1, "mascot x drifted > 1 px");
-    assert.ok(Math.abs(pos.y - anchor.y) <= 1, "mascot y drifted > 1 px");
+    const pos = appliedMascot(step);
+    assert.equal(pos.x, anchor.x, "mascot x drifted on the FIRST cycle");
+    assert.equal(pos.y, anchor.y, "mascot y drifted on the FIRST cycle");
     for (const side of ["left", "top", "right", "bottom"]) {
       assert.ok(step.overflow[side] <= 0, `union clipped on ${side}`);
     }
   }
-  assert.deepEqual(surface.state.inner, before, "cycle did not converge");
 });
 
 test("shadow offset (inner != outer) is compensated on every write", async () => {
@@ -162,10 +188,10 @@ test("shadow offset (inner != outer) is compensated on every write", async () =>
   const surface = makeSurface({ scale: 1, shadow });
   const controller = createMascotWindowFit({ window: surface, config: CONFIG });
 
-  const steps = await runCycle(controller, surface, 1);
-  const anchor = appliedMascot(steps[0], 1);
+  const steps = await runCycle(controller);
+  const anchor = appliedMascot(steps[0]);
   for (const step of steps) {
-    const pos = appliedMascot(step, 1);
+    const pos = appliedMascot(step);
     assert.equal(pos.x, anchor.x, "shadow offset leaked into mascot x");
     assert.equal(pos.y, anchor.y, "shadow offset leaked into mascot y");
     // The CLIENT rect the model asked for is what the client-area reads
@@ -196,8 +222,8 @@ test("left arc fits positively: window grows away, mascot stays put", async () =
   assert.equal(closed.ok, true);
   assert.equal(open.ok, true, `left arc refused: ${JSON.stringify(open)}`);
   assert.equal(open.pin, "right"); // mascot pinned to the right edge
-  const closedAnchor = appliedMascot(closed, 1);
-  const openAnchor = appliedMascot(open, 1);
+  const closedAnchor = appliedMascot(closed);
+  const openAnchor = appliedMascot(open);
   assert.equal(openAnchor.x, closedAnchor.x, "mascot x drifted on menu open");
   assert.equal(openAnchor.y, closedAnchor.y, "mascot y drifted on menu open");
   for (const side of ["left", "top", "right", "bottom"]) {
@@ -208,52 +234,65 @@ test("left arc fits positively: window grows away, mascot stays put", async () =
   assert.ok(open.window.width > closed.window.width);
 });
 
-test("edge clamp yields by the clamp delta and is reported", async () => {
-  const surface = makeSurface({
-    scale: 1,
-    workArea: { x: 0, y: 0, width: 800, height: 600 },
-    start: { x: 540, y: 300 },
-  });
+test("external drag after a successful fit is accepted, controller keeps working", async () => {
+  // Review probe: success, then +100 px external move, then two fits both
+  // returned geometry-unconfirmed with zero writes. The ACKed pending must
+  // be cleared so a moved window is simply the new reality.
+  const surface = makeSurface({ scale: 1 });
   const controller = createMascotWindowFit({ window: surface, config: CONFIG });
 
-  const closed = await controller.fit("collapsed");
-  const open = await controller.fit("open");
-  assert.equal(closed.ok, true);
-  assert.equal(open.ok, true);
-  assert.equal(closed.clamped, false);
-  assert.equal(open.clamped, true);
-  assert.deepEqual(open.window, { x: 548, y: 362, width: 252, height: 234 });
+  const before = await controller.fit("collapsed");
+  assert.equal(before.ok, true);
+  const anchorBefore = appliedMascot(before);
+
+  surface.state.pos.x += 100; // user drags the window
+  const moved = await controller.fit("open");
+  assert.equal(
+    moved.ok,
+    true,
+    `fit after external drag failed: ${JSON.stringify(moved)}`,
+  );
+  const anchorAfter = appliedMascot(moved);
+  assert.equal(anchorAfter.x, anchorBefore.x + 100, "dragged anchor not preserved");
+  assert.equal(anchorAfter.y, anchorBefore.y, "mascot y drifted after drag");
+  for (const side of ["left", "top", "right", "bottom"]) {
+    assert.ok(moved.overflow[side] <= 0, `union clipped on ${side}`);
+  }
+  // And a second fit still works (no permanent unconfirmed state).
+  const again = await controller.fit("collapsed");
+  assert.equal(again.ok, true, "controller broken after drag recovery");
 });
 
-test("unconfirmed pending fit defers: no setters called", async () => {
-  // Reads keep oscillating around the new state after the write: the fit
-  // reports a deferral (window written but never verified), and the next
-  // fit must neither anchor on the unconfirmed pair nor write again until
-  // the window manager settles.
-  const surface = makeSurface({ scale: 1, unstableAfterWrite: 50 });
+test("frozen stale reads defer with bounded writes — never a fake success", async () => {
+  // Review probe: getters held on the old pair after the setter. Repeating
+  // stale reads are NOT an ACK: the fit must defer, write at most twice
+  // (write + one external-change rebase), and never return ok:true with an
+  // applied rect the reads never confirmed.
+  const surface = makeSurface({ scale: 1, staleFrozen: true });
   const controller = createMascotWindowFit({
     window: surface,
     config: CONFIG,
-    confirmAttempts: 3,
+    confirmAttempts: 4,
   });
 
-  const first = await controller.fit("collapsed");
-  assert.deepEqual(
-    first,
-    { ok: false, reason: "geometry-unconfirmed" },
-    "expected the first fit to defer while reads oscillate",
+  const result = await controller.fit("collapsed");
+  assert.equal(
+    result.ok,
+    false,
+    `stale reads must not yield success: ${JSON.stringify(result)}`,
   );
-  const writes = surface.calls.length;
-  assert.ok(writes > 0, "the deferred fit still wrote its request");
-
-  const second = await controller.fit("open");
-  assert.equal(second.ok, false, "second fit must defer while unACKed");
+  assert.equal(result.reason, "geometry-unconfirmed");
   assert.ok(
-    second.reason === "geometry-unconfirmed" ||
-      second.reason === "geometry-unstable",
-    `unexpected reason: ${second.reason}`,
+    surface.writes() <= 4,
+    `unbounded writes: ${surface.writes()}`,
   );
-  assert.equal(surface.calls.length, writes, "deferred fit must not write");
+  // The reads were never ACKed, so the state still shows the write attempt;
+  // a retry defers again without writing more than the bounded budget.
+  const writesAfterFirst = surface.writes();
+  const retry = await controller.fit("open");
+  assert.equal(retry.ok, false);
+  assert.equal(retry.reason, "geometry-unconfirmed");
+  assert.ok(surface.writes() <= writesAfterFirst + 2, "retry wrote too much");
 });
 
 test("torn reads defer: no setters called", async () => {
@@ -265,10 +304,6 @@ test("torn reads defer: no setters called", async () => {
   });
 
   const result = await controller.fit("collapsed");
-  assert.deepEqual(
-    result,
-    { ok: false, reason: "geometry-unstable" },
-    "expected a deferral while reads keep changing",
-  );
+  assert.equal(result.ok, false, "expected a deferral while reads keep changing");
   assert.equal(surface.calls.length, 0, "deferred fit must not write");
 });

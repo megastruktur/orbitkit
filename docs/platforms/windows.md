@@ -103,15 +103,21 @@ Windows can be resized and moved at runtime in Tauri v2, including transparent, 
 **Where the per-state mechanism actually lives.** The MEGA-240 model (release 0.4.0) is a
 starter-side implementation, not a library service:
 
-- `examples/starter/src/lib/windowFit.ts` — the pure per-state math (and the same pure
-  math is published in `packages/orbitkit/src/windowFit.ts` for hosts).
+- `examples/starter/src/lib/windowFit.ts` — the pure per-state math (`demoWindowFit`).
+  The published `packages/orbitkit/src/windowFit.ts` helpers (`fitWindow`,
+  `clampToWorkArea`) are lower-level primitives — physical union+pad math that pads on
+  all sides and knows nothing about states, the menu arc or the bottom-centre pin — so
+  they are **not** a drop-in replacement: for the same 96 px mascot with pad 8,
+  `fitWindow` yields 112×112 while the starter's collapsed fit is 112×104.
 - `examples/starter/src/views/MascotView.svelte` (`applyWindowFit`, gated by
   `mascotWindowCfg?.fitContent === true`) — the state-driven controller that actually
   calls `setSize`/`setPosition`: it grows the window to the open-menu union **before** the
   spawn animation plays and shrinks it **after** the close animation finishes, re-fits on
   drag settle and monitor changes, and clamps into the monitor work area.
 - The plugin only carries the flag in config (`windows.mascotWindow.fitContent`,
-  default `false`) and emits state; it never resizes the window itself.
+  default `false`) and emits state; it does not perform the per-state `fitContent`
+  resize itself (its `show_overlay` still calls `set_size` on window creation and
+  re-show, sized for the open menu).
 
 **Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
 host must integrate the controller side as the starter does — the `windowFit` math, the
@@ -122,19 +128,23 @@ and the window permissions from
 **What the model guarantees — and what it does not.** The collapsed window fits the
 mascot plus the model's `menuPad` (8 px in the starter) above and on both sides; the bottom
 edge stays exactly at the mascot's bottom. A 96 px mascot therefore gets a **112×104**
-window in the collapsed state, not a strictly 96×96 one — `demoWindowFit({ mascot: 96,
+window in the collapsed state (with no visible transient content), not a strictly 96×96
+one — `demoWindowFit({ mascot: 96,
 menuPad: 8, state: "collapsed", ... })` returns exactly that (window 112×104, mascot
 anchor 96×96 at offset (8,8)). So the starter already removes the large open-menu-sized
-transparent rect, but a small `menuPad`-sized transparent margin remains; making the
-collapsed window exactly mascot-sized would require shrinking `menuPad` (at the cost of
-the pad's breathing room for bubble/badge content).
+transparent rect, but a small `menuPad`-sized transparent margin remains. Shrinking
+`menuPad` does not by itself make the window mascot-only either: visible transient
+content (bubble, badge) enters the fit as extra rects and grows the union regardless.
 
 On the resize/move pair: Tauri 2's separate `setSize`/`setPosition` calls cannot be made
 atomic, and for a bottom-pinned mascot screen-stability across a shrink is mathematically
-impossible (see the model history in `windowFit.ts`). What the design guarantees instead is
-containment — the mascot is fully inside the native window at every native-call boundary
-(the CSS pin makes its window-local position a pure function of the window size) — which is
-what removes the visible blink artifact of earlier designs; it is not atomicity.
+impossible (see the model history in `windowFit.ts`). The verifiable guarantee of the
+design is containment — the mascot is fully inside the native window at every native-call
+boundary (the CSS pin makes its window-local position a pure function of the window
+size). It is not atomicity: an intermediate frame can show the content at a shifted
+screen position until the second native call lands. This research makes no claim that the
+blink artifact is eliminated on any platform; that is a per-platform runtime question
+(Windows/Solarburn was not exercised here).
 
 ### 5.3 Recipe for host applications (e.g. Transcripter)
 
@@ -158,16 +168,19 @@ OrbitKit older than 0.4.0. The required setup, in order:
 }
 ```
 
-3. Integrate the per-state controller as the starter does (see
-   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)):
-   the `windowFit` math from `packages/orbitkit`, the bottom-centre CSS pin, menu
+3. Port and adapt the starter's per-state math —
+   `examples/starter/src/lib/windowFit.ts` (`demoWindowFit`) — **not** the
+   `packages/orbitkit` helpers (they are a different contract; see
+   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)),
+   together with the bottom-centre CSS pin, menu
    open/close hooks queueing `applyWindowFit("open" | "collapsed")`, and the permissions
    from section 5.4. The starter
    (`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) is the
    reference implementation.
 
 With that integration the collapsed window shrinks to mascot + `menuPad` (112×104 for a
-96 px mascot) and grows by the menu size only while the radial menu is open.
+96 px mascot with no visible bubble/badge) and grows by the menu size only while the
+radial menu is open.
 
 ### 5.4 Disabling user edge-resize
 

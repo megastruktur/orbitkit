@@ -19,7 +19,8 @@
     "prepare": "pnpm build",
     "build": "svelte-package -i src -o dist && node scripts/clean-dist.mjs dist",
     "check": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run && pnpm test:node",
+    "test:node": "pnpm build && node --test tests/regression/*.test.mjs"
   },
   "peerDependencies": {
     "@tauri-apps/api": "2.13.0",

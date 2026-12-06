@@ -63,3 +63,253 @@ Production release builds (`pnpm tauri build`) do not display a console window b
 ```
 
 Applications built on OrbitKit should keep this attribute in their own `src-tauri/src/main.rs` to ensure the console window is suppressed in release builds while remaining available for debugging.
+
+---
+
+## 5. Dynamic Per-State Window Sizing (`fitContent`)
+
+### 5.1 Why a collapsed mascot can own a window larger than itself
+
+By default the mascot overlay window is sized **once**, for the fully expanded radial menu
+(`crates/tauri-plugin-orbitkit/src/desktop.rs`, `calculate_overlay_size`):
+
+```
+overlaySize = max(mascotSize, 2 * (menuRadius + menuItemSize)) + 16
+```
+
+`show_overlay` applies this size whether the window is created or re-shown, and regardless
+of any config flag — the Rust plugin does not consume `fit_content` for window sizing
+(`MascotWindowConfig.fit_content` is parsed and stored, but only the frontend reads it).
+The collapsed mascot therefore sits inside a transparent native rect that reserves space
+for the menu. On Windows this is more than cosmetic: WebView2 has no per-pixel alpha
+hit-testing, so the invisible margin intercepts clicks aimed at windows underneath, and the
+K10 `WS_EX_TRANSPARENT | WS_EX_LAYERED` passthrough toggle is unreliable there — it
+glitches composition and still does not give per-pixel hit-testing (tauri#2090, wails#6088,
+tauri#15947). A permanently oversized transparent window is therefore the wrong shape for
+Windows, not just an aesthetic detail.
+
+### 5.2 Tauri v2 supports runtime resizing — the starter demonstrates it per state
+
+Windows can be resized and moved at runtime in Tauri v2, including transparent, undecorated,
+`always_on_top`, `skip_taskbar` overlays (the mascot window attribute set from
+[section 1](#1-transparency--frameless-windowing)). Both directions are used in OrbitKit today:
+
+- Rust: `show_overlay` re-applies `set_size` / `set_position` (`LogicalSize` /
+  `LogicalPosition`) on an existing window — `desktop.rs`.
+- JS guest code: `getCurrentWindow().setSize(new LogicalSize(w, h))` /
+  `setPosition(...)` — this is what the starter's mascot view does per state
+  (`examples/starter/src/views/MascotView.svelte`, `applyWindowFit`).
+
+**Where the per-state mechanism actually lives.** The MEGA-240 model (release 0.4.0) is a
+starter-side implementation, not a library service:
+
+- `examples/starter/src/lib/windowFit.ts` — the pure per-state math (`demoWindowFit`).
+  The published `packages/orbitkit/src/windowFit.ts` helpers (`fitWindow`,
+  `clampToWorkArea`) are lower-level primitives — physical union+pad math that pads on
+  all sides and knows nothing about states, the menu arc or the bottom-centre pin — so
+  they are **not** a drop-in replacement: for the same 96 px mascot with pad 8,
+  `fitWindow` yields 112×112 while the starter's collapsed fit is 112×104.
+- `examples/starter/src/views/MascotView.svelte` (`applyWindowFit`, gated by
+  `mascotWindowCfg?.fitContent === true`) — the state-driven controller that actually
+  calls `setSize`/`setPosition`: it grows the window to the open-menu union **before** the
+  spawn animation plays and shrinks it **after** the close animation finishes, re-fits on
+  drag settle and monitor changes, and clamps into the monitor work area.
+- The plugin only carries the flag in config (`windows.mascotWindow.fitContent`,
+  default `false`) and emits state; it does not perform the per-state `fitContent`
+  resize itself (its `show_overlay` still calls `set_size` on window creation and
+  re-show, sized for the open menu).
+
+**Library API (MEGA-245).** The per-state fit is published as a trio in
+`@orbitkit/ui` (Unreleased — not in any published version yet):
+
+- `mascotWindowFit` — the pure model: device-px (physical) INTEGER math;
+  bottom/top/left/right pin derived from the K7 arc side; arc union computed
+  from the config (no DOM measurement). Every config conversion (mascot,
+  headGap, pad, arc extents) is rounded outwards once and the fitted size is
+  integral — the written `PhysicalSize` is always native-whole. The fitted
+  size keeps device-px parity on the centred axis (`W ≡ M_r (mod 2)`), so
+  every centred pin lands on an exact device pixel: the first fit may
+  normalize an off-parity host window by up to 0.5 device px, and every
+  later fit preserves the mascot's device anchor bit-exact.
+- `createMascotWindowFit` — the controller over an injected window surface.
+  Write lifecycle, per the review contract: an unconfirmed write must be
+  ACKed by the reads before anything else runs, and the ORIGINAL target
+  stays pending until then — repeated stale/torn reads are never treated as
+  an application proof and never rebased away (a delayed move/size
+  application is picked up by the next fit); two agreeing reads are
+  required; the fit then issues ONE write pair (`setSize` then
+  `setPosition`, client→outer shadow offset compensated:
+  `outer = target_client − (inner − outer)`) and verifies it by reading
+  back. Only an ACK completes the call — otherwise it DEFERS
+  (`{ok:false, reason:"geometry-unconfirmed" | "geometry-unstable"}`); a
+  success is only ever returned for a VERIFIED write, never describing an
+  unverified rect. External changes are detected BEFORE writing: reality
+  different from the remembered expected position means a drag/DPI event
+  happened between fits, and the anchor is rebased to reality (drags are
+  never rolled back).
+- `createTauriMascotFitWindow` — the ready Tauri adapter: wraps the real
+  `Window` in explicit `PhysicalSize`/`PhysicalPosition` writes (plain
+  objects serialize to garbage through the runtime) and supplies the outer
+  frame for the compensation.
+
+Both model and controller hold the two invariants hosts need: the mascot's
+applied device anchor is stable across state changes, and the visible
+content union is fully contained in the applied window AND in the monitor
+work area. Anchor policy: the work-area clamp applies to the VISIBLE
+content union, not to the window rect — transparent margins may extend
+past the screen edge, so the mascot does not move when the menu opens at a
+screen edge unless the visible content itself would be cut. **OPEN GAP
+(pending captain decision):** when the visible arc itself overflows the
+screen edge, the mascot still shifts by that overflow (e.g. −6 px at
+radius 96 close to the edge; zero at radius ≤ ~90), so C2(a) zero-drift is
+NOT met on that extreme scenario — the alternative is clipping the visible
+arc, which would break containment; a ruling is required. When the shift
+happens, `clamped: true` is reported, the controller keeps the INTENT
+anchor, and the next fit restores the mascot to it. The pin side follows
+the arc side — arc `top` pins the mascot bottom-centre, arc `bottom` pins
+it top-centre, arc `left` pins it right-centre, arc `right` pins it
+left-centre — so the window always grows AWAY from the mascot (the
+left-side Transcripter arc now fits; mirror the CSS pin accordingly). A
+union extending past the pin edge is refused (`union-extends-past-pin`)
+instead of fitted with a clipping window.
+
+**Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
+host must integrate the controller side as the starter does — the `windowFit` math, the
+bottom-centre CSS pin (`.fit-shift`), menu open/close lifecycle hooks that queue the fits,
+and the window permissions from
+[section 5.4](#54-disabling-user-edge-resize).
+
+**Anti-pattern (observed in the wild, MEGA-245).** Centering the mascot and the arc
+origin in the window (`left: 50% / top: 50%`) and fitting the window to the DOM-measured
+content union has no fixed point: the resize re-centres the content, so the measured
+union is stale the moment it is applied. Iterating collapse → pre-grow → refine drifts
+the mascot across the screen — a numeric reproduction with real config values moved it
+88 → 60 → 31 px and never returned it — and leaves the arc clipped (25 px past the
+window edge). The bottom-centre pin plus the deterministic union is what removes both
+failure modes; `packages/orbitkit/src/mascotWindowFit.test.ts` pins this as a
+regression test.
+
+**Geometry source (Windows).** The fit computes CLIENT coordinates — reads
+must come from Tauri `innerPosition()` / `innerSize()`. The runtime
+`setPosition` writes the OUTER frame, and on frameless windows with a shadow
+tao offsets that frame (the delta is ≈ 0 on X11 but non-zero on Windows), so
+the controller reads `outerPosition()` too and compensates every write
+(`outer = target_client − (inner − outer)`). Hand-rolled callers that skip
+this compensation drift by the shadow offset on every state change; use
+`createTauriMascotFitWindow` instead.
+
+**What the model guarantees — and what it does not.** The collapsed window fits the
+mascot plus the model's `menuPad` (8 px in the starter) above and on both sides; the bottom
+edge stays exactly at the mascot's bottom. A 96 px mascot therefore gets a **112×104**
+window in the collapsed state (with no visible transient content), not a strictly 96×96
+one — `demoWindowFit({ mascot: 96,
+menuPad: 8, state: "collapsed", ... })` returns exactly that (window 112×104, mascot
+anchor 96×96 at offset (8,8)). So the starter already removes the large open-menu-sized
+transparent rect, but a small `menuPad`-sized transparent margin remains. Shrinking
+`menuPad` does not by itself make the window mascot-only either: visible transient
+content (bubble, badge) enters the fit as extra rects and grows the union regardless.
+
+On the resize/move pair: Tauri 2's separate `setSize`/`setPosition` calls cannot be made
+atomic, and for a bottom-pinned mascot screen-stability across a shrink is mathematically
+impossible (see the model history in `windowFit.ts`). The verifiable guarantee of the
+design is containment — the mascot is fully inside the native window at every native-call
+boundary (the CSS pin makes its window-local position a pure function of the window
+size). It is not atomicity: an intermediate frame can show the content at a shifted
+screen position until the second native call lands. This research makes no claim that the
+blink artifact is eliminated on any platform; that is a per-platform runtime question
+(Windows/Solarburn was not exercised here).
+
+### 5.3 Recipe for host applications (e.g. Transcripter)
+
+The Transcripter application itself is not in this repository, so its concrete cause
+remains a hypothesis: either it drives the mascot through the plugin's fixed-size
+`show_overlay` path without a starter-style per-state controller, and/or it bundles an
+OrbitKit older than 0.4.0. The required setup, in order:
+
+1. Use OrbitKit with the fit API — it is **Unreleased** as of this document
+   (merged on the MEGA-245 branch; not in any published `0.4.x` package).
+   Enable the flag in the OrbitKit config:
+
+```json
+{
+  "windows": {
+    "mascotWindow": {
+      "transparent": true,
+      "passthrough": true,
+      "fitContent": true
+    }
+  }
+}
+```
+
+2. Drive the window with the library's per-state fit controller —
+   `createMascotWindowFit` over `createTauriMascotFitWindow` (MEGA-245; see
+   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)).
+   Hand-rolling a fit from DOM measurement instead reproduces the drift/clip
+   failures documented in section 5.2. Queue `fit(...)` on the menu
+   open/close hooks.
+
+```ts
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  createMascotWindowFit,
+  createTauriMascotFitWindow,
+} from "@orbitkit/ui";
+
+const fit = createMascotWindowFit({
+  window: createTauriMascotFitWindow(
+    getCurrentWindow(), // the `orbitkit-mascot` window
+    async () => {
+      // orbitkit plugin `mascot_monitor`: physical work area of the
+      // monitor hosting the mascot (camelCase `PhysRect`).
+      const m = await invoke<{ workArea: { x: number; y: number; width: number; height: number } }>(
+        "plugin:orbitkit|mascot_monitor",
+      );
+      return m.workArea;
+    },
+  ),
+  config: { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 },
+});
+
+// On menu open / close (queueing fits is safe: they defer while the
+// window manager is still acknowledging the previous one):
+await fit.fit("open");
+await fit.fit("collapsed");
+```
+
+Keep the mascot's CSS pin matching the arc side (arc `top` →
+`left:50%; bottom:0`; arc `left` → `right:0; top:50%`; etc.), feed it
+CLIENT-area geometry (the adapter does), and grant the permissions from
+section 5.4. The starter
+(`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) remains
+the reference integration.
+
+With that integration the collapsed window shrinks to mascot + `menuPad` (112×104 for a
+96 px mascot with no visible bubble/badge) and grows by the menu size only while the
+radial menu is open.
+
+### 5.4 Disabling user edge-resize
+
+The mascot window is created without an explicit `resizable` flag, so tao's default
+(`resizable: true`) applies: on Windows an undecorated window exposes invisible edge zones
+that drag-resize it (`WM_NCHITTEST` border handling in tao). Programmatic resizing is
+unaffected by this flag — `set_inner_size` never consults it — so the overlay can be locked
+against user resizes without losing `fitContent`. Two ways, both verified against the
+locked tauri 2.13.0 / tao 0.38.0 sources:
+
+- **JS guest code** (`getCurrentWindow().setResizable(false)`): requires the capability
+  permission `core:window:allow-set-resizable` for the mascot window. Note that
+  `core:default` does **not** include it, and the starter's capability
+  (`examples/starter/src-tauri/capabilities/default.json`) currently grants only
+  `core:window:allow-set-size`, `allow-set-position` and
+  `allow-set-ignore-cursor-events` — a host following this recipe must add the
+  `set-resizable` permission to its capability file.
+- **Rust host code** (no capability change): call
+  `set_resizable(false)` on the `WebviewWindow`
+  for the `orbitkit-mascot` label once after window creation, e.g. in the Tauri `setup`
+  hook.
+
+Plugin gap: `MascotWindowConfig` has no `resizable` field yet, so the flag cannot be set
+declaratively in config; a follow-up may add `windows.mascotWindow.resizable` (builder
+`.resizable(...)`) with a default of `false` for the mascot overlay.

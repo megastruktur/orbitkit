@@ -9,7 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Per-state mascot window fit as a library API (`@orbitkit/ui`)** — `mascotWindowFit` /
+  `createMascotWindowFit` / `createTauriMascotFitWindow` (MEGA-245): the MEGA-240 starter
+  model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
+  the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
+  right-centre pin, …), so the window always grows away from the mascot. Device-px
+  INTEGER math end to end (config conversions rounded outwards once, integral native
+  sizes and positions) with size parity keeps every centred pin on an exact device
+  pixel — the mascot's anchor survives closed→open→closed bit-exact from the first
+  cycle. The work-area clamp applies to the VISIBLE content union: transparent margins
+  may extend past the screen edge; a genuine visible overflow still shifts the mascot
+  minimally (`clamped: true`) — C2(a) zero-drift is NOT met on that extreme scenario
+  (open gap pending captain decision; the alternative is clipping the visible arc).
+  The controller compensates the tao client→outer
+  shadow offset on every write, keeps
+  the original target pending until the reads ACK it (delayed move/size applications
+  are picked up, stale/torn reads never rebased away), issues one write pair per fit,
+  and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of anchoring on
+  unconfirmed reads — a success is only returned for a verified write. External drags
+  are detected before writing and rebase the anchor to reality. Unions extending past
+  the pin edge are refused (`union-extends-past-pin`). Regression suites: vitest unit
+  invariants plus a `node --test` applied-cycle entrypoint
+  (`pnpm --filter @orbitkit/ui test:node`) covering scale 1.0/1.5, shadow offsets,
+  edge clamp + anchor restoration, side arcs, drag recovery, delayed move/size in both
+  orders, fractional configs (integer native sizes), frozen-stale and torn reads, and
+  pinning the centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc
+  clipping) that motivated the API.
 
 ## [0.4.0] — 2026-12-06
 

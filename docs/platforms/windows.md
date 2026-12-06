@@ -63,3 +63,88 @@ Production release builds (`pnpm tauri build`) do not display a console window b
 ```
 
 Applications built on OrbitKit should keep this attribute in their own `src-tauri/src/main.rs` to ensure the console window is suppressed in release builds while remaining available for debugging.
+
+---
+
+## 5. Dynamic Per-State Window Sizing (`fitContent`)
+
+### 5.1 Why a collapsed mascot can own a window larger than itself
+
+By default the mascot overlay window is sized **once**, for the fully expanded radial menu
+(`crates/tauri-plugin-orbitkit/src/desktop.rs`, `calculate_overlay_size`):
+
+```
+overlaySize = max(mascotSize, 2 * (menuRadius + menuItemSize)) + 16
+```
+
+The collapsed mascot therefore sits inside a transparent native rect that reserves space for
+the menu. On Windows this is more than cosmetic: WebView2 has no per-pixel alpha hit-testing,
+so the invisible margin intercepts clicks aimed at windows underneath, and the K10
+`WS_EX_TRANSPARENT | WS_EX_LAYERED` passthrough toggle is unreliable there — it glitches
+composition and still does not give per-pixel hit-testing (tauri#2090, wails#6088,
+tauri#15947). A permanently oversized transparent window is therefore the wrong shape for
+Windows, not just an aesthetic detail.
+
+### 5.2 Tauri v2 supports runtime resizing — OrbitKit ships it as `fitContent`
+
+Windows can be resized and moved at runtime in Tauri v2, including transparent, undecorated,
+`always_on_top`, `skip_taskbar` overlays (the mascot window attribute set from
+[section 1](#1-transparency--frameless-windowing)). Both directions are used in OrbitKit today:
+
+- Rust: `show_overlay` re-applies `set_size` / `set_position` (`LogicalSize` /
+  `LogicalPosition`) on an existing window — `desktop.rs`.
+- JS guest code: `getCurrentWindow().setSize(new LogicalSize(w, h))` /
+  `setPosition(...)` — this is what the starter's mascot view does per state
+  (`examples/starter/src/views/MascotView.svelte`, `applyWindowFit`).
+
+MEGA-240 (starter, release 0.4.0) turns this into a per-state contract, enabled by the
+config flag `windows.mascotWindow.fitContent` (default `false`):
+
+- **Collapsed** — the window fits the visible content: the mascot plus any visible
+  transient content (bubble/badge). No invisible margin, so nothing blocks neighbouring
+  apps even where passthrough misbehaves.
+- **Menu open** — the window grows to the open-menu union (mascot + arc + pad) **before**
+  the spawn animation plays, so the wave never clips.
+- **Menu close** — the window shrinks **after** the closing animation has fully finished,
+  so the converging discs never clip.
+- The mascot is pinned bottom-centre inside the window by CSS, and each fit keeps the
+  mascot fully inside the window at every native-call boundary; the fit is clamped into the
+  monitor work area. See `examples/starter/src/lib/windowFit.ts` for the model and its
+  history (including the macOS one-frame blink between separate `setSize`/`setPosition`
+  calls that this design avoids).
+
+### 5.3 Recipe for host applications (e.g. Transcripter)
+
+1. Use OrbitKit `>= 0.4.0` (MEGA-240 landed in 0.4.0).
+2. Enable the flag in the OrbitKit config:
+
+```json
+{
+  "windows": {
+    "mascotWindow": {
+      "transparent": true,
+      "passthrough": true,
+      "fitContent": true
+    }
+  }
+}
+```
+
+With `fitContent: true` the collapsed window equals the mascot-sized rect and grows by the
+menu size only while the radial menu is open — the behaviour requested for the Solarburn PC
+build. The starter example (`examples/starter/src/orbitkit.config.json`) shows a working
+configuration.
+
+### 5.4 Disabling user edge-resize
+
+The mascot window is created without an explicit `resizable` flag, so tao's default
+(`resizable: true`) applies: on Windows an undecorated window exposes invisible edge zones
+that drag-resize it (`WM_NCHITTEST` border handling in tao). Programmatic resizing is
+unaffected by this flag — `set_inner_size` never consults it — so the overlay can be locked
+against user resizes without losing `fitContent`:
+
+- Guest code today: `await getCurrentWindow().setResizable(false)` (maps to
+  `plugin:window|set_resizable`; available in Rust as `WebviewWindow::set_resizable`).
+- Plugin gap: `MascotWindowConfig` has no `resizable` field yet, so the flag cannot be set
+  declaratively in config; a follow-up may add `windows.mascotWindow.resizable`
+  (builder `.resizable(...)`) with a default of `false` for the mascot overlay.

@@ -7,6 +7,22 @@ export type { ItemPosition } from "./geometry.js";
 export { resolveMenuAngles } from "./geometry.js";
 export { resolveMenuOrigin } from "./geometry.js";
 export type { AnchorRect, MenuOrigin } from "./geometry.js";
+export {
+  createMascotWindowFit,
+  mascotWindowFit,
+} from "./mascotWindowFit.js";
+export type {
+  CreateMascotWindowFitOptions,
+  LogicalPoint,
+  MascotFitState,
+  MascotFitWindowSurface,
+  MascotWindowFitConfig,
+  MascotWindowFitController,
+  MascotWindowFitInput,
+  MascotWindowFitResult,
+  MascotWindowFitSuccess,
+  MascotWindowFitViolation,
+} from "./mascotWindowFit.js";
 export { sanitizeMenuIconSvg, sanitizeMenuIconToDataUrl } from "./iconSanitize.js";
 export type { MenuStaggerSpec } from "./menuAnimation.js";
 export { getTotalAnimationDuration } from "./menuAnimation.js";

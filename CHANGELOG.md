@@ -9,7 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Per-state mascot window fit as a library API (`@orbitkit/ui`)** — `mascotWindowFit` /
+  `createMascotWindowFit` (MEGA-245): the MEGA-240 starter model (bottom-centre pin, K7
+  arc anchor, deterministic union — no DOM measurement) published for host overlays.
+  Guarantees the mascot's screen rect is immovable across state changes (minus an
+  explicit work-area clamp) and the content union is fully contained in the window;
+  pin-violating arcs are refused (`union-dips-below-pin`). Geometry must come from
+  Tauri `innerPosition()` / `innerSize()` (outer frames are shadow-offset on Windows).
+  Regression tests pin the closed→open→closed invariants at scale 1.0/1.5 and the
+  centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc clipping) that
+  motivated the API.
 
 ## [0.4.0] — 2026-12-06
 

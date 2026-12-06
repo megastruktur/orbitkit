@@ -119,11 +119,37 @@ starter-side implementation, not a library service:
   resize itself (its `show_overlay` still calls `set_size` on window creation and
   re-show, sized for the open menu).
 
+**Library API (MEGA-245).** The model itself is now published: `mascotWindowFit`
+computes the per-state fit (bottom-centre pin, K7 arc anchor, deterministic
+config-driven union — no DOM measurement) and `createMascotWindowFit` drives it over
+an injected window surface (`setSize` then `setPosition`, with stabilized geometry
+reads). Both enforce the two invariants hosts need: the mascot's screen rect is
+identical across state changes unless a work-area clamp displaces the window, and the
+visible content union is fully contained in the window. Configs whose arc dips below
+the mascot's bottom pin line are refused (`union-dips-below-pin`) instead of fitted
+with a window that clips the arc.
+
 **Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
 host must integrate the controller side as the starter does — the `windowFit` math, the
 bottom-centre CSS pin (`.fit-shift`), menu open/close lifecycle hooks that queue the fits,
 and the window permissions from
 [section 5.4](#54-disabling-user-edge-resize).
+
+**Anti-pattern (observed in the wild, MEGA-245).** Centering the mascot and the arc
+origin in the window (`left: 50% / top: 50%`) and fitting the window to the DOM-measured
+content union has no fixed point: the resize re-centres the content, so the measured
+union is stale the moment it is applied. Iterating collapse → pre-grow → refine drifts
+the mascot across the screen — a numeric reproduction with real config values moved it
+88 → 60 → 31 px and never returned it — and leaves the arc clipped (25 px past the
+window edge). The bottom-centre pin plus the deterministic union is what removes both
+failure modes; `packages/orbitkit/src/mascotWindowFit.test.ts` pins this as a
+regression test.
+
+**Geometry source (Windows).** Feed the fit with CLIENT-area geometry — Tauri
+`innerPosition()` / `innerSize()`, never `outerPosition()` / `outerSize()`. On
+frameless windows with a shadow, tao offsets the outer frame (the delta is ≈ 0 on X11
+but non-zero on Windows); outer-based fits displace the content by exactly that offset
+on every state change.
 
 **What the model guarantees — and what it does not.** The collapsed window fits the
 mascot plus the model's `menuPad` (8 px in the starter) above and on both sides; the bottom
@@ -168,15 +194,17 @@ OrbitKit older than 0.4.0. The required setup, in order:
 }
 ```
 
-3. Port and adapt the starter's per-state math —
-   `examples/starter/src/lib/windowFit.ts` (`demoWindowFit`) — **not** the
-   `packages/orbitkit` helpers (they are a different contract; see
-   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state)),
-   together with the bottom-centre CSS pin, menu
-   open/close hooks queueing `applyWindowFit("open" | "collapsed")`, and the permissions
-   from section 5.4. The starter
-   (`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) is the
-   reference implementation.
+3. Drive the window with the library's per-state fit controller — `createMascotWindowFit`
+   (or the pure `mascotWindowFit` model) from `@orbitkit/ui` (MEGA-245). It implements
+   the bottom-centre-pin model directly; hand-rolling a fit from DOM measurement
+   instead reproduces the drift/clip failures documented in
+   [section 5.2](#52-tauri-v2-supports-runtime-resizing--the-starter-demonstrates-it-per-state).
+   Keep the bottom-centre CSS pin (`left: 50%; bottom: 0`), queue
+   `fit("open" | "collapsed")` on the menu open/close hooks, feed it CLIENT-area
+   geometry (`innerPosition()` / `innerSize()`, see section 5.2), and grant the
+   permissions from section 5.4. The starter
+   (`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) remains
+   the reference integration.
 
 With that integration the collapsed window shrinks to mascot + `menuPad` (112×104 for a
 96 px mascot with no visible bubble/badge) and grows by the menu size only while the

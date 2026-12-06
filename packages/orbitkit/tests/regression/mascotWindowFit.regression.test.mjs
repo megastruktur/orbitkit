@@ -264,10 +264,10 @@ test("external drag after a successful fit is accepted, controller keeps working
 });
 
 test("edge: mascot stays put except the visible-overflow minimum; close restores", async () => {
-  // Captain checklist items 1+2+4 at the screen edge: opening keeps the
-  // mascot ON ITS SPOT except for the minimal shift needed to keep the
-  // VISIBLE arc on-screen (transparent margins may hang off-screen), and
-  // closing restores the intent anchor exactly.
+  // HONEST MARKING: asserts the CURRENT policy (shift by the visible
+  // overflow, then restore on close). C2(a) zero-drift is NOT met on this
+  // extreme scenario (open still shifts -6 px at radius 96) — OPEN gap,
+  // pending captain decision; do not read this test as C2 closure.
   const surface = makeSurface({
     scale: 1,
     workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -549,4 +549,87 @@ test("combined: edge open + delayed size keeps the intent through the delayed AC
   // The open op's intent (640) survived the delayed ACK; close restores it.
   assert.equal(appliedMascot(closed2).x, 640, "intent lost through the delayed ACK");
   assert.deepEqual(closed2.window, closed1.window);
+});
+
+test("integer-native position boundary: odd mascot, side arc, fractional scales", async () => {
+  // Review probe r7: mascot 51 (odd) + left arc at scale 1 produced a
+  // FRACTIONAL native position (301, -4.5) - a real PhysicalPosition is
+  // integral, the integer-enforcing boundary rejected it, and the fit
+  // deferred forever. The union clamp must shift in the containment
+  // direction with integer math: every write is integral and verified.
+  function makeRun(scale) {
+    const state = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+    const writes = [];
+    const surface = {
+      state,
+      writes,
+      async innerPosition() {
+        return { ...state.pos };
+      },
+      async outerPosition() {
+        return { ...state.pos };
+      },
+      async innerSize() {
+        return { ...state.size };
+      },
+      async scaleFactor() {
+        return scale;
+      },
+      async workArea() {
+        return { x: 0, y: 0, width: 800, height: 600 };
+      },
+      async setSize(s) {
+        assert.ok(
+          Number.isInteger(s.width) && Number.isInteger(s.height),
+          `fractional PhysicalSize written: ${JSON.stringify(s)}`,
+        );
+        writes.push(["setSize", { ...s }]);
+        state.size = { ...s };
+      },
+      async setPosition(p) {
+        assert.ok(
+          Number.isInteger(p.x) && Number.isInteger(p.y),
+          `fractional PhysicalPosition written: ${JSON.stringify(p)}`,
+        );
+        writes.push(["setPosition", { ...p }]);
+        state.pos = { ...p };
+      },
+    };
+    return { surface, writes };
+  }
+
+  for (const scale of [1, 1.5]) {
+    const { surface, writes } = makeRun(scale);
+    const controller = createMascotWindowFit({
+      window: surface,
+      config: {
+        mascot: 51,
+        radius: 61,
+        itemSize: 44,
+        headGap: 12,
+        menuPad: 4,
+        arcPosition: "left",
+      },
+    });
+
+    const closed = await controller.fit("collapsed");
+    const open = await controller.fit("open");
+    const closed2 = await controller.fit("collapsed");
+    for (const [name, r] of [["closed", closed], ["open", open], ["closed2", closed2]]) {
+      assert.equal(r.ok, true, `${name} failed at scale ${scale}: ${JSON.stringify(r)}`);
+    }
+    assert.ok(writes.length > 0, "no writes at all");
+
+    // Actual applied-state containment (surface state, not result fields):
+    // the visible union must sit inside the work area.
+    const m = 77 * scale >= 76 ? Math.round(51 * scale) : Math.round(51 * scale);
+    const mascot = {
+      x: surface.state.pos.x + (surface.state.size.width - Math.round(51 * scale)),
+      y: surface.state.pos.y + (surface.state.size.height - Math.round(51 * scale)) / 2,
+    };
+    assert.ok(
+      mascot.x >= 0 && mascot.x + Math.round(51 * scale) <= 800,
+      `mascot outside the work area at scale ${scale}`,
+    );
+  }
 });

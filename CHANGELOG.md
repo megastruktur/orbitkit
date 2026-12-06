@@ -17,12 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
   right-centre pin, …), so the window always grows away from the mascot. Device-px
   INTEGER math end to end (config conversions rounded outwards once, integral native
-  sizes) with size parity keeps every centred pin on an exact device pixel — the
-  mascot's anchor survives closed→open→closed bit-exact from the first cycle. The
-  work-area clamp applies to the VISIBLE content union: transparent margins may extend
-  past the screen edge, so the mascot does not move when the menu opens at an edge;
-  only a genuine visible overflow shifts it minimally (`clamped: true`) and the intent
-  anchor is restored on the next fit. The controller compensates the tao client→outer
+  sizes and positions) with size parity keeps every centred pin on an exact device
+  pixel — the mascot's anchor survives closed→open→closed bit-exact from the first
+  cycle. The work-area clamp applies to the VISIBLE content union: transparent margins
+  may extend past the screen edge; a genuine visible overflow still shifts the mascot
+  minimally (`clamped: true`) — C2(a) zero-drift is NOT met on that extreme scenario
+  (open gap pending captain decision; the alternative is clipping the visible arc).
+  The controller compensates the tao client→outer
   shadow offset on every write, keeps
   the original target pending until the reads ACK it (delayed move/size applications
   are picked up, stale/torn reads never rebased away), issues one write pair per fit,

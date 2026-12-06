@@ -173,19 +173,6 @@ const CENTRE_BY_ARC: Record<MascotArcPosition, number> = {
   left: 180,
 };
 
-/** Nudges `pos` so [pos, pos + size] lies inside [areaPos, areaPos + areaSize]. */
-function clampRange(
-  pos: number,
-  size: number,
-  areaPos: number,
-  areaSize: number,
-): number {
-  if (size >= areaSize) return areaPos;
-  if (pos < areaPos) return areaPos;
-  if (pos + size > areaPos + areaSize) return areaPos + areaSize - size;
-  return pos;
-}
-
 const CARDINALS = [0, 90, 180, 270];
 
 /**
@@ -404,8 +391,25 @@ export function mascotWindowFit(
   const visH = maxY - minY;
   const visX = baseX + pinLocal.x + minX;
   const visY = baseY + pinLocal.y + minY;
-  const sx = clampRange(visX, visW, input.workArea.x, input.workArea.width) - visX;
-  const sy = clampRange(visY, visH, input.workArea.y, input.workArea.height) - visY;
+  // Integer-safe containment shift: fractional union extents (odd mascot
+  // sizes at fractional scales put fractional edges on odd pin geometry)
+  // must still produce an INTEGER native position, so the shift rounds in
+  // the containment direction (left/top overflow ceils up, right/bottom
+  // overflow floors down — the visible content ends up fully inside).
+  const workRight = input.workArea.x + input.workArea.width;
+  const workBottom = input.workArea.y + input.workArea.height;
+  let sx = 0;
+  if (visX < input.workArea.x) {
+    sx = Math.ceil(input.workArea.x - visX);
+  } else if (visX + visW > workRight) {
+    sx = Math.floor(workRight - (visX + visW));
+  }
+  let sy = 0;
+  if (visY < input.workArea.y) {
+    sy = Math.ceil(input.workArea.y - visY);
+  } else if (visY + visH > workBottom) {
+    sy = Math.floor(workBottom - (visY + visH));
+  }
   const cx = baseX + sx;
   const cy = baseY + sy;
   const clamped = sx !== 0 || sy !== 0;

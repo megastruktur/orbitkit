@@ -76,6 +76,10 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
   });
 
   it("yields to the work-area edge by the visible-overflow delta only", () => {
+    // HONEST MARKING: this asserts the CURRENT policy (shift by the visible
+    // overflow). C2(a) zero-drift is NOT met on this extreme scenario — the
+    // alternative is clipping the visible arc. OPEN gap, pending captain
+    // decision; do not read this test as C2 closure.
     const input = {
       ...BASE,
       workArea: { x: 0, y: 0, width: 800, height: 600 },

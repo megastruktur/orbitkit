@@ -122,35 +122,45 @@ starter-side implementation, not a library service:
 **Library API (MEGA-245).** The per-state fit is published as a trio in
 `@orbitkit/ui` (Unreleased — not in any published version yet):
 
-- `mascotWindowFit` — the pure model: device-px (physical) integer math;
+- `mascotWindowFit` — the pure model: device-px (physical) INTEGER math;
   bottom/top/left/right pin derived from the K7 arc side; arc union computed
-  from the config (no DOM measurement). The fitted size keeps device-px
-  parity on the centred axis (`W ≡ M_r (mod 2)`), so every centred pin lands
-  on an exact device pixel: the first fit may normalize an off-parity host
-  window by up to 0.5 device px, and every later fit preserves the mascot's
-  device anchor bit-exact.
+  from the config (no DOM measurement). Every config conversion (mascot,
+  headGap, pad, arc extents) is rounded outwards once and the fitted size is
+  integral — the written `PhysicalSize` is always native-whole. The fitted
+  size keeps device-px parity on the centred axis (`W ≡ M_r (mod 2)`), so
+  every centred pin lands on an exact device pixel: the first fit may
+  normalize an off-parity host window by up to 0.5 device px, and every
+  later fit preserves the mascot's device anchor bit-exact.
 - `createMascotWindowFit` — the controller over an injected window surface.
   Write lifecycle, per the review contract: an unconfirmed write must be
-  ACKed by the reads before anything else runs; two agreeing reads are
-  required; the fit writes `setSize` then `setPosition` with the client→outer
-  shadow offset compensated (`outer = target_client − (inner − outer)`);
-  the write is then verified by reading back. Reads that settle on a stable
-  different value are an external change (drag / DPI / WM clamp): the
-  controller accepts the new base and re-fits from it (one rebase per call —
-  writes are bounded at two, and the unverified operation stays pending).
-  Reads that keep changing defer the call
+  ACKed by the reads before anything else runs, and the ORIGINAL target
+  stays pending until then — repeated stale/torn reads are never treated as
+  an application proof and never rebased away (a delayed move/size
+  application is picked up by the next fit); two agreeing reads are
+  required; the fit then issues ONE write pair (`setSize` then
+  `setPosition`, client→outer shadow offset compensated:
+  `outer = target_client − (inner − outer)`) and verifies it by reading
+  back. Only an ACK completes the call — otherwise it DEFERS
   (`{ok:false, reason:"geometry-unconfirmed" | "geometry-unstable"}`); a
   success is only ever returned for a VERIFIED write, never describing an
-  unverified rect.
+  unverified rect. External changes are detected BEFORE writing: reality
+  different from the remembered expected position means a drag/DPI event
+  happened between fits, and the anchor is rebased to reality (drags are
+  never rolled back).
 - `createTauriMascotFitWindow` — the ready Tauri adapter: wraps the real
   `Window` in explicit `PhysicalSize`/`PhysicalPosition` writes (plain
   objects serialize to garbage through the runtime) and supplies the outer
   frame for the compensation.
 
 Both model and controller hold the two invariants hosts need: the mascot's
-applied device anchor is identical across state changes unless a work-area
-clamp displaces the window, and the visible content union is fully contained
-in the applied window. The pin side follows the arc side — arc `top` pins the
+applied device anchor is stable across state changes, and the visible
+content union is fully contained in the applied window. Anchor policy: the
+controller remembers the INTENT anchor; a fit clamped at a work-area edge
+yields visually (`clamped: true`) and keeps the intent, so the next fit
+RESTORES the mascot to it — closing the menu returns the mascot to where it
+was opened, even at the screen edge (the open state itself is displaced by
+the clamp by construction; a user drag between fits rebases the intent).
+The pin side follows the arc side — arc `top` pins the
 mascot bottom-centre, arc `bottom` pins it top-centre, arc `left` pins it
 right-centre, arc `right` pins it left-centre — so the window always grows
 AWAY from the mascot (the left-side Transcripter arc now fits; mirror the CSS

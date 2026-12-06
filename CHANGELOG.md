@@ -16,18 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
   the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
   right-centre pin, …), so the window always grows away from the mascot. Device-px
-  integer math with size parity keeps every centred pin on an exact device pixel — the
-  mascot's anchor survives closed→open→closed bit-exact from the first cycle. The
-  controller compensates the tao client→outer shadow offset on every write, verifies
-  each write by reading back, accepts external drag/DPI changes by refitting from the
-  observed base (one rebase per call), and defers (`geometry-unconfirmed` /
-  `geometry-unstable`) instead of anchoring on torn/unconfirmed reads — a success is
-  only returned for a verified write. Unions extending past the pin edge are refused
-  (`union-extends-past-pin`). Regression suites: vitest unit invariants plus a
-  `node --test` applied-cycle entrypoint (`pnpm --filter @orbitkit/ui test:node`) covering
-  scale 1.0/1.5, shadow offsets, edge clamp, side arcs, drag recovery, stale-frozen and
-  torn reads, and pinning the centered-layout anti-pattern (mascot drift 88→60→31 px,
-  25 px arc clipping) that motivated the API.
+  INTEGER math end to end (config conversions rounded outwards once, integral native
+  sizes) with size parity keeps every centred pin on an exact device pixel — the
+  mascot's anchor survives closed→open→closed bit-exact from the first cycle, and
+  anchor restoration returns the mascot to its open point after a clamped edge fit.
+  The controller compensates the tao client→outer shadow offset on every write, keeps
+  the original target pending until the reads ACK it (delayed move/size applications
+  are picked up, stale/torn reads never rebased away), issues one write pair per fit,
+  and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of anchoring on
+  unconfirmed reads — a success is only returned for a verified write. External drags
+  are detected before writing and rebase the anchor to reality. Unions extending past
+  the pin edge are refused (`union-extends-past-pin`). Regression suites: vitest unit
+  invariants plus a `node --test` applied-cycle entrypoint
+  (`pnpm --filter @orbitkit/ui test:node`) covering scale 1.0/1.5, shadow offsets,
+  edge clamp + anchor restoration, side arcs, drag recovery, delayed move/size in both
+  orders, fractional configs (integer native sizes), frozen-stale and torn reads, and
+  pinning the centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc
+  clipping) that motivated the API.
 
 ## [0.4.0] — 2026-12-06
 

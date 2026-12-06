@@ -87,8 +87,9 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
 
     expect(closed.clamped).toBe(false);
     // Ideal open rect (562, 362) overflows 800 wide by 14; the clamp shifts
-    // the window by exactly that, the mascot riding along. Edge policy
-    // (clamp semantics vs absolute drift-0) is a captain-level call.
+    // the window by exactly that and reports `clamped: true`. The
+    // controller keeps the intent anchor, so the NEXT fit restores the
+    // mascot (see the controller regression suite: 640 -> 626 -> 640).
     expect(open.clamped).toBe(true);
     expect(open.window).toEqual({ x: 548, y: 362, width: 252, height: 234 });
     expect(open.mascotScreen).toEqual({ x: 626, y: 500, width: 96, height: 96 });

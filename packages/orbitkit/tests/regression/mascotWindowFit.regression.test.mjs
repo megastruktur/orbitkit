@@ -263,6 +263,191 @@ test("external drag after a successful fit is accepted, controller keeps working
   assert.equal(again.ok, true, "controller broken after drag recovery");
 });
 
+test("edge clamp yields visually and RESTORES the anchor on close", async () => {
+  // Captain checklist item 2: closing the menu returns the mascot to where
+  // it was opened — even at the screen edge. The open fit clamps (the
+  // mascot yields to the edge, `clamped: true`), the close fit restores the
+  // intent anchor: 640 -> 626 -> 640 (was 640 -> 626 -> 626).
+  const surface = makeSurface({
+    scale: 1,
+    workArea: { x: 0, y: 0, width: 800, height: 600 },
+    start: { x: 540, y: 300 },
+  });
+  const controller = createMascotWindowFit({ window: surface, config: CONFIG });
+
+  const closed1 = await controller.fit("collapsed");
+  const open = await controller.fit("open");
+  const closed2 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  assert.equal(open.ok, true);
+  assert.equal(closed2.ok, true);
+  assert.equal(open.clamped, true);
+  assert.equal(appliedMascot(closed1).x, 640);
+  assert.equal(appliedMascot(open).x, 626, "open fit did not yield to the edge");
+  assert.equal(
+    appliedMascot(closed2).x,
+    640,
+    "close fit did not restore the intent anchor",
+  );
+  assert.deepEqual(closed2.window, closed1.window);
+});
+
+test("delayed size application: defer, then ACK on the next fit", async () => {
+  // Review probe: the surface applies the move immediately, the size only
+  // later (no external drag). The fit must defer ONCE (bounded single write
+  // pair, target kept pending), then the next fit ACKs and succeeds.
+  const st = {
+    pos: { x: 100, y: 100 },
+    size: { width: 296, height: 296 },
+  };
+  let pendingSize = null; // written by setSize; lands on the surface later
+  const surface = {
+    settle: () => {
+      if (pendingSize) st.size = { ...pendingSize };
+    },
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1280, height: 800 };
+    },
+    async setSize(size) {
+      pendingSize = { ...size }; // applied later, not immediately
+    },
+    async setPosition(position) {
+      st.pos = { ...position };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: CONFIG,
+    confirmAttempts: 3,
+  });
+
+  const first = await controller.fit("collapsed");
+  assert.deepEqual(
+    first,
+    { ok: false, reason: "geometry-unconfirmed" },
+    "expected the first fit to defer while the size applies late",
+  );
+
+  // The delayed size lands; reality now matches the kept target. The next
+  // fit ACKs the pending target and issues its own write — which is again
+  // applied late by this surface, so IT defers too (honest): one more
+  // settle + fit completes the cycle successfully.
+  surface.settle();
+  const second = await controller.fit("open");
+  assert.deepEqual(
+    second,
+    { ok: false, reason: "geometry-unconfirmed" },
+    "expected the second fit to defer while ITS size applies late",
+  );
+  surface.settle();
+  const third = await controller.fit("open");
+  assert.equal(
+    third.ok,
+    true,
+    `fit after eventual ACK failed: ${JSON.stringify(third)}`,
+  );
+  assert.deepEqual(third.applied.position, { x: third.window.x, y: third.window.y });
+  assert.deepEqual(third.applied.size, { width: third.window.width, height: third.window.height });
+});
+
+test("delayed move application: defer, then ACK on the next fit", async () => {
+  // Same probe, opposite order: the size applies immediately, the move
+  // later. Both orders must end in an eventual ACK + successful next cycle.
+  const st = {
+    pos: { x: 100, y: 100 },
+    size: { width: 296, height: 296 },
+  };
+  let pendingPos = null; // written by setPosition; lands on the surface later
+  const surface = {
+    settle: () => {
+      if (pendingPos) st.pos = { ...pendingPos };
+    },
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1280, height: 800 };
+    },
+    async setSize(size) {
+      st.size = { ...size };
+    },
+    async setPosition(position) {
+      pendingPos = { ...position }; // applied later
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: CONFIG,
+    confirmAttempts: 3,
+  });
+
+  const first = await controller.fit("collapsed");
+  assert.deepEqual(first, { ok: false, reason: "geometry-unconfirmed" });
+
+  // The delayed move lands; reality now matches the kept target.
+  surface.settle();
+  const second = await controller.fit("collapsed");
+  assert.equal(second.ok, true, `next fit failed: ${JSON.stringify(second)}`);
+  const anchor = appliedMascot(second);
+  // The settle applied the written position; the collapsed anchor must sit
+  // exactly at the restored bottom-centre pin of the settled geometry.
+  const expectedAnchor = {
+    x: st.pos.x + (st.size.width - 96) / 2,
+    y: st.pos.y + st.size.height - 96,
+  };
+  assert.equal(anchor.x, expectedAnchor.x, "anchor x wrong after delayed move");
+  assert.equal(anchor.y, expectedAnchor.y, "anchor y wrong after delayed move");
+});
+
+test("fractional config yields INTEGER native sizes (headGap 11 probe)", async () => {
+  // Review probe: headGap 11 produced 378x349.5 / 316x291.75. Native
+  // physical sizes must be integers at every scale.
+  for (const [scale, minWidth] of [[1.5, 378], [1.25, 316]]) {
+    const surface = makeSurface({ scale });
+    const controller = createMascotWindowFit({
+      window: surface,
+      config: { mascot: 96, radius: 96, itemSize: 44, headGap: 11, menuPad: 8 },
+    });
+    const result = await controller.fit("open");
+    assert.equal(result.ok, true, `open failed at scale ${scale}`);
+    assert.equal(
+      result.applied.size.width % 1,
+      0,
+      `fractional width at scale ${scale}`,
+    );
+    assert.equal(
+      result.applied.size.height % 1,
+      0,
+      `fractional height at scale ${scale}`,
+    );
+    assert.ok(result.applied.size.width >= minWidth);
+    for (const side of ["left", "top", "right", "bottom"]) {
+      assert.ok(result.overflow[side] <= 0, `union clipped on ${side}`);
+    }
+  }
+});
+
 test("frozen stale reads defer with bounded writes — never a fake success", async () => {
   // Review probe: getters held on the old pair after the setter. Repeating
   // stale reads are NOT an ACK: the fit must defer, write at most twice

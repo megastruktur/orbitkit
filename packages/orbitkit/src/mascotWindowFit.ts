@@ -17,10 +17,12 @@
  * every later fit keeps the anchor bit-exact (regression-tested).
  *
  * Contract (the invariants hosts need):
- *  (a) the mascot's SCREEN rect is identical before and after a fit, unless
- *      a work-area clamp displaces the window (the mascot then yields to the
- *      edge like any OS window — drift equals the clamp delta, never a clip;
- *      edge policy is a captain-level decision, see docs §5.2);
+ *  (a) the mascot's SCREEN rect is identical before and after a fit; when a
+ *      work-area clamp forces a displacement (edge fit), the controller
+ *      keeps the INTENT anchor and the next fit RESTORES the mascot to it —
+ *      closing the menu returns the mascot to where it was opened, even at
+ *      the screen edge (the clamped state itself is displaced by
+ *      construction, reported via `clamped: true`);
  *  (b) the state union of the VISIBLE content is fully contained in the
  *      fitted window (overflow <= 0 per side).
  *
@@ -87,13 +89,20 @@ export interface MascotWindowFitInput {
   arcPosition?: MascotArcPosition;
   /** Arc span in degrees, centred on the `arcPosition` side; default 180. */
   arcSpan?: number;
-  /**
-   * Additional VISIBLE content rects (speech bubble, badge) in CURRENT
+  /** Additional VISIBLE content rects (speech bubble, badge) in CURRENT
    * window-local DEVICE px. Unioned into both states so transient content
    * is never clipped. Must not extend past the pin edge — the pinned layout
    * cannot show it (the fit refuses such input).
    */
   extraRects?: readonly PhysicalRect[];
+  /**
+   * INTENT anchor: device screen px of the mascot's top-left the fit should
+   * restore/hold. When present, the window is positioned so the mascot
+   * lands exactly here (subject to the work-area clamp — a clamped fit
+   * reports `clamped: true` and the controller keeps this intent for the
+   * next fit). Omitted → the current rendered position is preserved.
+   */
+  anchor?: PhysicalPoint;
 }
 
 export interface MascotWindowFitSuccess {
@@ -239,7 +248,7 @@ export function mascotWindowFit(
   const M = Math.round(input.mascot * scale);
   const half = Math.round((input.itemSize * scale) / 2);
   const padDevice = Math.ceil(input.menuPad * scale);
-  const headGapDevice = input.headGap * scale;
+  const headGapDevice = Math.ceil(input.headGap * scale);
 
   // Current mascot pin (device px) — exact for on-parity windows, fractional
   // for a host window the model will normalize with its first write.
@@ -337,17 +346,17 @@ export function mascotWindowFit(
   let width: number;
   let height: number;
   if (pin === "bottom") {
-    width = Math.max(M - 2 * minXp, 2 * maxXp - M);
-    height = M - minYp;
+    width = Math.ceil(Math.max(M - 2 * minXp, 2 * maxXp - M));
+    height = Math.ceil(M - minYp);
   } else if (pin === "top") {
-    width = Math.max(M - 2 * minXp, 2 * maxXp - M);
-    height = M + maxYp;
+    width = Math.ceil(Math.max(M - 2 * minXp, 2 * maxXp - M));
+    height = Math.ceil(M + maxYp);
   } else if (pin === "right") {
-    width = M - minXp;
-    height = Math.max(M - 2 * minYp, 2 * maxYp - M);
+    width = Math.ceil(M - minXp);
+    height = Math.ceil(Math.max(M - 2 * minYp, 2 * maxYp - M));
   } else {
-    width = M + maxXp;
-    height = Math.max(M - 2 * minYp, 2 * maxYp - M);
+    width = Math.ceil(M + maxXp);
+    height = Math.ceil(Math.max(M - 2 * minYp, 2 * maxYp - M));
   }
   // Device-pixel parity: a centred pin must land on an exact device pixel,
   // so (size − M) must be even on the centred axis; grow by 1 px (never
@@ -370,10 +379,14 @@ export function mascotWindowFit(
   // Ideal window position keeps the mascot's screen position exactly; a
   // work-area clamp moves the window (the mascot rides along and yields to
   // the edge like any OS window — never clipped: the pin edge is the
-  // mascot's edge by construction). The first fit may round the write by
-  // <= 0.5 device px when it normalizes an off-parity host window.
-  const idealX = g.x - pinLocal.x;
-  const idealY = g.y - pinLocal.y;
+  // mascot's edge by construction). With an explicit `anchor` the fit aims
+  // at the INTENT position (anchor restoration after a clamped yield);
+  // without one it keeps the CURRENT rendered position. The first fit may
+  // round the write by <= 0.5 device px when it normalizes an off-parity
+  // host window.
+  const aim: PhysicalPoint = input.anchor ?? g;
+  const idealX = aim.x - pinLocal.x;
+  const idealY = aim.y - pinLocal.y;
   const cx = Math.round(
     clampRange(idealX, width, input.workArea.x, input.workArea.width),
   );
@@ -469,9 +482,6 @@ export interface MascotWindowFitApplied {
   /** Client origin + size as WRITTEN and ACKed by the reads (device px). */
   position: PhysicalPoint;
   size: { width: number; height: number };
-  /** True when an external change (drag/DPI) was accepted and the fit was
-   * recomputed from the new base during this call. */
-  refit: boolean;
 }
 
 export type MascotWindowFitControllerResult =
@@ -504,19 +514,28 @@ const sameSize = (
  *
  * Write lifecycle (bounded, honest):
  *  1. If a previous write is still unconfirmed, the reads must show it
- *     (ACK); otherwise the fit DEFERS — an anchor is never computed from an
- *     unconfirmed pair. A confirmed write clears `pending` entirely, so
- *     external drags/DPI changes are simply the new reality.
+ *     (ACK); otherwise the fit DEFERS and the expected target STAYS pending
+ *     — the original target is kept until it is confirmed, so a delayed
+ *     move/size application is picked up by the next fit (no rebase on
+ *     repeated non-ACK reads: a repeated stale/torn pair is not an
+ *     application proof and never invents a shadow offset).
  *  2. Geometry reads must agree twice in a row; otherwise DEFER
  *     (`geometry-unstable`).
- *  3. Fit → write `setSize` then `setPosition` with the client→outer shadow
- *     offset compensated (`outer = target_client − (inner − outer)`).
- *  4. Verify: reads must reach the written pair within the budget. Reads
- *     that settle on a STABLE different value are an external change (drag /
- *     WM clamp): accept it, re-fit from that base (one rebase per call —
- *     writes are bounded at two). Reads that keep changing → DEFER
- *     (`geometry-unconfirmed`). A success is only ever returned for a
- *     VERIFIED write; an unverified rect is never reported as applied.
+ *  3. Anchor memory with external-change detection: the controller keeps
+ *     `intent` (restoration target) and `expected` (where the mascot should
+ *     be per the last accepted fit). Current reality != `expected` → an
+ *     external drag/DPI event moved the window between fits → both are
+ *     rebased to reality BEFORE fitting (drags are never rolled back).
+ *  4. Fit → ONE write pair (`setSize` then `setPosition`, client→outer
+ *     shadow offset compensated) → verify: the reads must reach the
+ *     requested pair within the budget. ACK → success (applied == requested,
+ *     verified). Anything else → DEFER (`geometry-unconfirmed`); a success
+ *     is only ever returned for a VERIFIED write.
+ *  5. Anchor restoration: when the fit clamped at a work-area edge
+ *     (`clamped: true`), the intent stays at the pre-clamp anchor and the
+ *     next non-clamped fit restores the mascot to it — close returns the
+ *     mascot to where it was opened, even at the screen edge (captain
+ *     checklist item 2).
  */
 export function createMascotWindowFit(
   options: CreateMascotWindowFitOptions,
@@ -524,6 +543,10 @@ export function createMascotWindowFit(
   const readAttempts = options.readAttempts ?? 3;
   const confirmAttempts = options.confirmAttempts ?? 5;
   let pending: PendingWrite | null = null;
+  // Anchor memory: `intent` = restoration target; `expected` = where the
+  // mascot should be per the last accepted fit (reality). Both device px.
+  let intent: PhysicalPoint | null = null;
+  let expected: PhysicalPoint | null = null;
 
   const readOnce = async () => {
     const [pos, outer, size, scale, work] = await Promise.all([
@@ -538,7 +561,9 @@ export function createMascotWindowFit(
 
   return {
     async fit(state, extraRects) {
-      // 1. Confirm our own previous write, if it is still pending.
+      // 1. Confirm our own previous write, if it is still pending. The
+      // original target stays pending until the reads show it — a delayed
+      // move/size application is picked up here (never rebased away).
       if (pending) {
         let confirmed = false;
         for (let i = 0; i < confirmAttempts; i++) {
@@ -569,88 +594,91 @@ export function createMascotWindowFit(
         return { ok: false, reason: "geometry-unstable" };
       }
 
-      // 3. Fit → write → verify, with at most one external-change rebase.
-      const buildInput = (
-        pos: PhysicalPoint,
-        size: { width: number; height: number },
-        work: PhysicalRect,
-        scale: number,
-      ) => ({
-        // Physical-native model: client geometry as-is.
-        window: { x: pos.x, y: pos.y, width: size.width, height: size.height },
-        workArea: work,
-        scale,
+      // 3. External-change detection BEFORE writing: if reality moved away
+      // from what we last accepted, a drag/DPI event happened between fits.
+      // Rebase the anchor to reality — user drags are never rolled back.
+      const config = options.config;
+      const arcPosition = config.arcPosition ?? "top";
+      const pin: MascotPin = PIN_BY_ARC[arcPosition];
+      const M = Math.round(config.mascot * read.scale);
+      const current: PhysicalPoint = {
+        x:
+          pin === "left"
+            ? read.pos.x
+            : pin === "right"
+              ? read.pos.x + read.size.width - M
+              : read.pos.x + (read.size.width - M) / 2,
+        y:
+          pin === "top"
+            ? read.pos.y
+            : pin === "bottom"
+              ? read.pos.y + read.size.height - M
+              : read.pos.y + (read.size.height - M) / 2,
+      };
+      if (expected === null || intent === null) {
+        // First fit adopts the current position (initial normalization).
+        intent = { ...current };
+        expected = { ...current };
+      } else if (!samePoint(current, expected)) {
+        intent = { ...current };
+        expected = { ...current };
+      }
+
+      // 4. Fit (physical-native, aiming at the intent anchor) → ONE write
+      // pair → verify.
+      const result = mascotWindowFit({
+        window: { x: read.pos.x, y: read.pos.y, width: read.size.width, height: read.size.height },
+        workArea: read.work,
+        scale: read.scale,
         state,
         extraRects,
-        ...options.config,
+        anchor: { ...intent },
+        ...config,
       });
-
-      let result = mascotWindowFit(
-        buildInput(read.pos, read.size, read.work, read.scale),
-      );
       if (!result.ok) return result;
 
-      for (let pass = 0; pass < 2; pass++) {
-        const target = result.window;
-        const offset = { x: read.pos.x - read.outer.x, y: read.pos.y - read.outer.y };
-        const writePos = { x: target.x - offset.x, y: target.y - offset.y };
-        await options.window.setSize({
-          width: target.width,
-          height: target.height,
-        });
-        await options.window.setPosition(writePos);
-        // Pending tracks the expected CLIENT pair (the reads are client
-        // area); the OUTER write is target − shadow offset.
-        pending = { pos: { x: target.x, y: target.y }, size: target };
+      const target = result.window;
+      const offset = { x: read.pos.x - read.outer.x, y: read.pos.y - read.outer.y };
+      await options.window.setSize({
+        width: target.width,
+        height: target.height,
+      });
+      await options.window.setPosition({
+        x: target.x - offset.x,
+        y: target.y - offset.y,
+      });
+      // Pending tracks the expected CLIENT pair (the reads are client
+      // area); the OUTER write is target − shadow offset.
+      pending = { pos: { x: target.x, y: target.y }, size: target };
 
-        // 4. Verify: read until the client area shows the target (ACK),
-        // settles on a stable different value (external change — rebase), or
-        // keeps changing (defer).
-        let observed = await readOnce();
-        let acked =
-          samePoint(observed.pos, pending.pos) &&
-          sameSize(observed.size, pending.size);
-        let external: { pos: PhysicalPoint; size: { width: number; height: number } } | null =
-          null;
-        for (let i = 1; i < confirmAttempts; i++) {
-          const r = await readOnce();
-          if (samePoint(r.pos, pending.pos) && sameSize(r.size, pending.size)) {
-            observed = r;
-            acked = true;
-            break;
-          }
-          if (samePoint(r.pos, observed.pos) && sameSize(r.size, observed.size)) {
-            observed = r; // stable non-requested: external change
-            external = r;
-            break;
-          }
-          observed = r; // still changing
+      // 5. Verify: reads must reach the requested pair within the budget.
+      // Anything else defers — a success is only returned for a VERIFIED
+      // write, and the unconfirmed target stays pending for the next fit.
+      let acked = false;
+      for (let i = 0; i < confirmAttempts; i++) {
+        const r = await readOnce();
+        if (samePoint(r.pos, pending.pos) && sameSize(r.size, pending.size)) {
+          acked = true;
+          break;
         }
-        if (acked) {
-          pending = null; // verified — nothing left to confirm
-          return {
-            ...result,
-            applied: { position: { x: target.x, y: target.y }, size: target, refit: pass > 0 },
-          };
-        }
-        if (!external) {
-          // Reads kept changing across the whole budget: no trustworthy
-          // geometry. The write stays pending; the next fit retries the
-          // ACK first.
-          return { ok: false, reason: "geometry-unconfirmed" };
-        }
-        // External change (drag / DPI / WM clamp): accept the new base and
-        // re-fit from it. The pending operation of THIS pass stays pending
-        // (never ACKed by the reads) — the next fit must confirm reality
-        // before writing again, per the review contract.
-        read = { ...read, pos: external.pos, size: external.size };
-        result = mascotWindowFit(
-          buildInput(external.pos, external.size, read.work, read.scale),
-        );
-        if (!result.ok) return result;
       }
-      // Unreachable: pass loop returns on every branch.
-      return { ok: false, reason: "geometry-unconfirmed" };
+      if (!acked) {
+        return { ok: false, reason: "geometry-unconfirmed" };
+      }
+      pending = null;
+      expected = { x: result.mascotScreen.x, y: result.mascotScreen.y };
+      // A clamped fit yielded to the edge: keep the intent anchor so the
+      // next fit restores the mascot (close returns to the open point).
+      if (!result.clamped) {
+        intent = { x: result.mascotScreen.x, y: result.mascotScreen.y };
+      }
+      return {
+        ...result,
+        applied: {
+          position: { x: target.x, y: target.y },
+          size: { width: target.width, height: target.height },
+        },
+      };
     },
   };
 }

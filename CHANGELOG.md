@@ -9,8 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.4.0] — 2026-12-06
+
+### Added
+
+- **CSS custom property theming for `PopupSheet`** — every visual token (backdrop, sheet bg/border/radius/shadow/color, header bg/border, title color, close button border/color/radius, footer) is overridable via `--orbitkit-sheet-*` variables; previous hardcoded values stay as defaults, so existing consumers are unaffected. Android radial item colors aligned to the same palette.
+
 ### Fixed
 
+- **Radial menu caption dead-centre on horizontal arcs** — the caption no longer jumps when the label changes; it stays centered on the arc for both left and right long/short labels (campaign okc2).
 - **Collapsed mascot window bounds (MEGA-240)** — the mascot window no longer keeps the open-menu-sized transparent rect around the collapsed icon. The starter now fits the window bounds to the VISIBLE content per state: collapsed = icon-sized union (mascot + visible bubble/badge), open = menu-arc union, so the invisible margin can no longer overlap or block neighbouring apps even where K10 passthrough toggling misbehaves (Windows/WebView2 has no per-pixel alpha hit-test — tauri#2090, wails#6088 — and toggling `WS_EX_TRANSPARENT|WS_EX_LAYERED` glitches composition — tauri#15947). The menu-open grow happens before the spawn wave; the collapse shrink waits for the closing wave (`getTotalAnimationDuration`, now exported) so the converging discs never clip. There is NO clamp-compensating content translate (proving round 3: it clipped the menu arc at screen edges and drifted re-fits on async window managers): the fit clamps the whole window into the work area and the mascot rides with it — all menu discs stay inside the clamped window, and near a work-area edge the icon yields like any OS window, never clipped. Fits compute from the view's own geometry state — the rendered mascot screen position plus the window size, tracked as two individually-consistent fields — and never re-read the OS after the boot sample (async WMs serve torn position/size pairs; state-driven fits make tears structurally impossible on the toggle path). Window events (`onMoved`/`onResized`) are correlated against the pending own applies: a matching payload confirms the operation, stale echoes of a previous operation are ignored, an external move racing an unconfirmed own operation is deferred (never lost) and applied when the correlation resolves; an own operation unconfirmed for 2 s is considered lost and event reconciliation reopens. With Tauri 2's separate `setSize`/`setPosition` an unclamped shrink repositions the icon within the window for one frame (bounded, never clipped). Fits are queued (`queueFit`) and idempotent; the boot fit, post-drag/monitor settle, and bubble/badge visibility changes all run through the same path. Starter-local: `demoWindowFit` gained `state` + `extraRects`; `clampFixedWindow` was removed (the settle re-fit subsumes it).
 
 ### Changed

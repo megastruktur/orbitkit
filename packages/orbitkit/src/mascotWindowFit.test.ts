@@ -77,14 +77,13 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     }
   });
 
-  it("never moves the mascot at a screen edge (adaptive side, no clamp)", () => {
+  it("escalates placement-impossible at a screen edge (no shift, no clip)", () => {
     // Captain decision 2026-12-07: original C2(a)+(b) hold WITHOUT
-    // exceptions — the mascot never moves, the union stays inside the
-    // WINDOW; the window's transparent margins may extend past the screen
-    // edge. The adaptive search keeps the preferred side when its visible
-    // union fits the work area (top arc at the right edge: union right
-    // 806 > 800 means the ARC is 6px off-SCREEN at radius 96 — yet the
-    // mascot still never moves, and no side fits better here).
+    // exceptions — the mascot never moves AND the visible arc is never
+    // clipped. At this edge spot the top arc's visible right edge is 6px
+    // off-screen (radius 96) and no other side fits → the model escalates
+    // `placement-impossible` instead of shifting or clipping. The host
+    // keeps the menu closed at such spots (its decision).
     const input = {
       ...BASE,
       workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -93,30 +92,28 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     const closed = mascotWindowFit({ ...input, state: "collapsed" });
     const open = mascotWindowFit({ ...input, state: "open" });
     const closed2 = mascotWindowFit({ ...input, state: "collapsed", window: open.ok ? open.window : input.window });
-    if (!closed.ok || !open.ok || !closed2.ok) return expect.unreachable();
+    if (!closed.ok || !closed2.ok) return expect.unreachable();
 
-    expect(open.arcPosition).toBe("top"); // preferred side, kept
-    expect(open.mascotScreen).toEqual(closed.mascotScreen);
+    expect(closed.mascotScreen).toEqual({ x: 640, y: 500, width: 96, height: 96 });
     expect(closed2.mascotScreen).toEqual(closed.mascotScreen);
-    expect(open.window).toEqual({ x: 562, y: 362, width: 252, height: 234 });
-    // C2(b): the union is fully inside the WINDOW.
-    for (const side of ["left", "top", "right", "bottom"] as const) {
-      expect(open.overflow[side]).toBeLessThanOrEqual(0);
-      expect(closed.overflow[side]).toBeLessThanOrEqual(0);
-      expect(closed2.overflow[side]).toBeLessThanOrEqual(0);
-    }
-    // Window containment, not screen containment: the transparent margin
-    // extends past the work-area edge by design.
-    expect(open.window.x + open.window.width).toBeGreaterThan(800);
+    expect(open).toEqual({
+      ok: false,
+      reason: "placement-impossible",
+      arcPosition: "top",
+      visibleOffScreen: { left: 0, top: 0, right: 6, bottom: 0 },
+    });
+    // Only the padded window rect would hang off-screen; the model reports
+    // the VISIBLE overflow precisely.
   });
 
-  it("flips the arc side when the preferred side would hang off-screen", () => {
-    // Mascot 51 at 4px from the TOP edge with a left arc: the left-side
-    // arc rises 57.5px above the screen — the adaptive search keeps the
-    // mascot EXACTLY at its anchor and falls back to the configured side
-    // (no candidate fits on-screen at this spot; the union is still fully
-    // inside the window). drift = 0, window containment holds.
-    const input = {
+  it("flips to a fitting side at the top edge; corners escalate", () => {
+    // Mascot 51 at 4px from the TOP edge with a left arc configured: the
+    // left arc rises 57.5px above the screen, so the adaptive search FLIPS
+    // to the bottom arc — which opens fully on-screen — while the mascot
+    // stays EXACTLY at (400,4). In a true corner (0,0) no side fits and
+    // the model escalates placement-impossible (mascot untouched, nothing
+    // clipped silently, host decides).
+    const base = {
       ...BASE,
       mascot: 51,
       radius: 61,
@@ -125,19 +122,33 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
       menuPad: 4,
       arcPosition: "left" as const,
       workArea: { x: 0, y: 0, width: 800, height: 600 },
-      window: { x: 396, y: 0, width: 55, height: 59 },
     };
-    const closed = mascotWindowFit({ ...input, state: "collapsed" });
-    const open = mascotWindowFit({ ...input, state: "open" });
-    if (!closed.ok || !open.ok) return expect.unreachable();
+    const topEdge = mascotWindowFit({
+      ...base,
+      state: "open",
+      window: { x: 396, y: 0, width: 55, height: 59 },
+    });
+    if (!topEdge.ok) return expect.unreachable();
+    expect(topEdge.arcPosition).toBe("bottom");
+    expect(topEdge.pin).toBe("top");
+    expect(topEdge.mascotScreen).toEqual({ x: 400, y: 4, width: 51, height: 51 });
+    // The visible union is fully on-screen (downward arc).
+    expect(topEdge.contentUnion.y).toBeGreaterThanOrEqual(0);
+    expect(topEdge.contentUnion.y + topEdge.contentUnion.height).toBeLessThanOrEqual(600);
 
-    expect(closed.mascotScreen).toEqual({ x: 400, y: 4, width: 51, height: 51 });
-    expect(open.mascotScreen).toEqual(closed.mascotScreen);
-    expect(open.window.x + open.window.width).toBeGreaterThanOrEqual(
-      open.mascotScreen.x + 51,
-    );
-    for (const side of ["left", "top", "right", "bottom"] as const) {
-      expect(open.overflow[side]).toBeLessThanOrEqual(0);
+    const corner = mascotWindowFit({
+      ...base,
+      state: "open",
+      window: { x: 0, y: 0, width: 55, height: 59 },
+    });
+    expect(corner).toMatchObject({
+      ok: false,
+      reason: "placement-impossible",
+      arcPosition: "left",
+    });
+    if (!corner.ok && corner.reason === "placement-impossible") {
+      expect(corner.visibleOffScreen.top).toBeGreaterThan(0);
+      expect(corner.visibleOffScreen.left).toBeGreaterThan(0);
     }
   });
 
@@ -156,7 +167,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
       reason: "union-extends-past-pin",
       overflowPastPin: expect.any(Number),
     });
-    if (!fit.ok) {
+    if (!fit.ok && fit.reason === "union-extends-past-pin") {
       expect(fit.overflowPastPin).toBeGreaterThan(0);
     }
   });

@@ -150,6 +150,19 @@ export interface MascotWindowFitViolation {
   overflowPastPin: number;
 }
 
+/** No arc side shows the visible menu uncut on-screen at this anchor, and
+ * the contract forbids both mascot movement and clipping — the placement
+ * is impossible. Nothing was written; the host decides what to do. */
+export interface MascotWindowFitPlacementImpossible {
+  ok: false;
+  reason: "placement-impossible";
+  /** The arc side the fallback kept. */
+  arcPosition: MascotArcPosition;
+  /** Visible-union overflow past the work area per side, device px
+   * (> 0 where the menu would be cut by the screen edge). */
+  visibleOffScreen: { left: number; top: number; right: number; bottom: number };
+}
+
 /** Fit could not run on trustworthy geometry (deferred, nothing applied). */
 export interface MascotWindowFitDeferred {
   ok: false;
@@ -160,7 +173,8 @@ export interface MascotWindowFitDeferred {
 
 export type MascotWindowFitResult =
   | MascotWindowFitSuccess
-  | MascotWindowFitViolation;
+  | MascotWindowFitViolation
+  | MascotWindowFitPlacementImpossible;
 
 /** Which window edge the mascot sits flush with (from the arc side). */
 export type MascotPin = "bottom" | "top" | "right" | "left";
@@ -461,6 +475,29 @@ export function mascotWindowFit(
     };
   }
 
+  if (!chosen.visFits) {
+    // The kept side's VISIBLE union extends past the work area: no arc
+    // side shows the menu uncut at this anchor, and the contract forbids
+    // both mascot movement and clipping. Escalate explicitly — the host
+    // decides (keep the menu closed, react, reconfigure); nothing is
+    // written and the anchor stays untouched.
+    const visX = Math.round(aim.x - chosen.pinLocal.x) + chosen.pinLocal.x + chosen.minX;
+    const visY = Math.round(aim.y - chosen.pinLocal.y) + chosen.pinLocal.y + chosen.minY;
+    const visW = chosen.maxX - chosen.minX;
+    const visH = chosen.maxY - chosen.minY;
+    return {
+      ok: false,
+      reason: "placement-impossible",
+      arcPosition: chosen.side,
+      visibleOffScreen: {
+        left: Math.max(0, work.x - visX),
+        top: Math.max(0, work.y - visY),
+        right: Math.max(0, visX + visW - workRight),
+        bottom: Math.max(0, visY + visH - workBottom),
+      },
+    };
+  }
+
   const cx = Math.round(aim.x - chosen.pinLocal.x);
   const cy = Math.round(aim.y - chosen.pinLocal.y);
   const window: PhysicalRect = {
@@ -549,13 +586,16 @@ export interface CreateMascotWindowFitOptions {
 }
 
 /** The client-area pair this controller expects to see once its write is
- * ACKed (device px), plus the anchor bookkeeping the operation must
- * complete on ACK — identical for immediate and delayed ACKs. */
+ * ACKed (device px), plus the FULL layout-context bookkeeping the operation
+ * must complete on ACK — identical for immediate and delayed ACKs (the
+ * chosen pin included: a delayed ACK of an adaptive side flip must not be
+ * misread as an external drag). */
 interface PendingWrite {
   pos: PhysicalPoint;
   size: { width: number; height: number };
   intentAfter: PhysicalPoint;
   expectedAfter: PhysicalPoint;
+  pinAfter: MascotPin;
 }
 
 export interface MascotWindowFitApplied {
@@ -567,6 +607,7 @@ export interface MascotWindowFitApplied {
 export type MascotWindowFitControllerResult =
   | (MascotWindowFitSuccess & { applied: MascotWindowFitApplied })
   | MascotWindowFitViolation
+  | MascotWindowFitPlacementImpossible
   | MascotWindowFitDeferred;
 
 export interface MascotWindowFitController {
@@ -619,9 +660,9 @@ export function createMascotWindowFit(
   const readAttempts = options.readAttempts ?? 3;
   const confirmAttempts = options.confirmAttempts ?? 5;
   let pending: PendingWrite | null = null;
-  // Anchor memory: `intent` = restoration-free fixed anchor (the mascot
-  // never moves); `expected` = where the mascot should be per the last
-  // accepted fit (reality). Both device px.
+  // Anchor memory: `intent` = fixed anchor (the mascot never moves);
+  // `expected` = where the mascot should be per the last accepted fit
+  // (reality). Both device px.
   let intent: PhysicalPoint | null = null;
   let expected: PhysicalPoint | null = null;
   // Pin of the CURRENT layout (the last result's arc side) — used to derive
@@ -637,6 +678,17 @@ export function createMascotWindowFit(
       options.window.workArea(),
     ]);
     return { pos, outer, size, scale, work };
+  };
+
+  /** Completes an ACKed operation: anchor bookkeeping AND the chosen pin —
+   * the single finalizer for immediate and delayed ACKs alike (skipping
+   * `pinAfter` on the delayed path made the controller read the flipped
+   * layout with the OLD pin, i.e. its own flip looked like a drag). */
+  const completeAck = (op: PendingWrite) => {
+    pending = null;
+    intent = { ...op.intentAfter };
+    expected = { ...op.expectedAfter };
+    lastPin = op.pinAfter;
   };
 
   return {
@@ -657,11 +709,9 @@ export function createMascotWindowFit(
           return { ok: false, reason: "geometry-unconfirmed" };
         }
         // Delayed ACK: complete the SAME operation's bookkeeping as an
-        // immediate ACK would — otherwise a side flip lands in the
+        // immediate ACK would — pin included, or a side flip lands in the
         // external-change check below and clobbers the anchor.
-        intent = { ...pending.intentAfter };
-        expected = { ...pending.expectedAfter };
-        pending = null; // ACKed: the operation is complete
+        completeAck(pending);
       }
 
       // 2. Stable reads.
@@ -739,14 +789,14 @@ export function createMascotWindowFit(
       });
       // Pending tracks the expected CLIENT pair (the reads are client
       // area); the OUTER write is target − shadow offset. It also carries
-      // the operation's anchor bookkeeping so a DELAYED ACK completes the
-      // same operation as an immediate one (a side flip must not look like
-      // an external drag on the next fit).
+      // the operation's full layout context (chosen pin included) so a
+      // DELAYED ACK completes the same operation as an immediate one.
       const operation: PendingWrite = {
         pos: { x: target.x, y: target.y },
         size: target,
         intentAfter: { x: result.mascotScreen.x, y: result.mascotScreen.y },
         expectedAfter: { x: result.mascotScreen.x, y: result.mascotScreen.y },
+        pinAfter: result.pin,
       };
       pending = operation;
 
@@ -765,11 +815,8 @@ export function createMascotWindowFit(
       if (!acked) {
         return { ok: false, reason: "geometry-unconfirmed" };
       }
-      // ACK (immediate or delayed): complete THIS operation's bookkeeping.
-      pending = null;
-      intent = { ...operation.intentAfter };
-      expected = { ...operation.expectedAfter };
-      lastPin = result.pin;
+      // ACK (immediate): complete THIS operation's bookkeeping.
+      completeAck(operation);
       return {
         ...result,
         applied: {

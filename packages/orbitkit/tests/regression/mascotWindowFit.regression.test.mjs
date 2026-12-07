@@ -263,41 +263,6 @@ test("external drag after a successful fit is accepted, controller keeps working
   assert.equal(again.ok, true, "controller broken after drag recovery");
 });
 
-test("edge: mascot NEVER moves — transparent margins hang off-screen (C2(a))", async () => {
-  // Captain decision 2026-12-07: original C2(a)+(b) hold without
-  // exceptions. Opening at the screen edge keeps the mascot EXACTLY on its
-  // anchor (640); the window's transparent right margin extends past the
-  // work-area edge by design and the preferred top arc is kept (the arc's
-  // visible right edge is 6px off-SCREEN at radius 96 — window containment
-  // still holds; at radius <= ~90 nothing is off-screen at all).
-  const surface = makeSurface({
-    scale: 1,
-    workArea: { x: 0, y: 0, width: 800, height: 600 },
-    start: { x: 540, y: 300 },
-  });
-  const controller = createMascotWindowFit({ window: surface, config: CONFIG });
-
-  const closed1 = await controller.fit("collapsed");
-  const open = await controller.fit("open");
-  const closed2 = await controller.fit("collapsed");
-  assert.equal(closed1.ok, true);
-  assert.equal(open.ok, true);
-  assert.equal(closed2.ok, true);
-
-  assert.equal(appliedMascot(closed1).x, 640);
-  assert.equal(appliedMascot(open).x, 640, "mascot moved on menu open");
-  assert.equal(appliedMascot(closed2).x, 640, "mascot moved on menu close");
-  assert.equal(open.arcPosition, "top"); // preferred side kept
-  assert.deepEqual(open.window, { x: 562, y: 362, width: 252, height: 234 });
-  assert.deepEqual(closed2.window, closed1.window);
-  // C2(b): the union is fully inside the window in every state.
-  for (const fit of [closed1, open, closed2]) {
-    for (const side of ["left", "top", "right", "bottom"]) {
-      assert.ok(fit.overflow[side] <= 0, `union clipped on ${side}`);
-    }
-  }
-});
-
 test("delayed size application: defer, then ACK on the next fit", async () => {
   // Review probe: the surface applies the move immediately, the size only
   // later (no external drag). The fit must defer ONCE (bounded single write
@@ -499,16 +464,14 @@ test("torn reads defer: no setters called", async () => {
   assert.equal(surface.calls.length, 0, "deferred fit must not write");
 });
 
-test("combined: edge open + delayed size keeps the intent through the delayed ACK", async () => {
-  // Review probe r6: success collapsed, then open with immediate move and
-  // delayed size, then closed. The delayed ACK must complete the open
-  // operation's bookkeeping, or the clamped transition is misread as a drag
-  // and the intent is lost (was 640 -> 626 -> 626). Anchors:
-  // 640 -> 640 -> 640 (no shift; transparent margins hang off-screen).
+test("edge open escalates placement-impossible without writing (C2(a)+(b))", async () => {
+  // Captain decision: no mascot movement, no clipping. At this edge spot
+  // the top arc's visible right edge is 6px off-screen and no other side
+  // fits → the fit ESCALATES placement-impossible instead of shifting or
+  // clipping; nothing is written and the anchor stays intact.
   let pos = { x: 540, y: 300 };
   let size = { width: 296, height: 296 };
-  let hold = false;
-  let queued = null;
+  let writes = 0;
   const surface = {
     async innerPosition() {
       return { ...pos };
@@ -526,10 +489,11 @@ test("combined: edge open + delayed size keeps the intent through the delayed AC
       return { x: 0, y: 0, width: 800, height: 600 };
     },
     async setSize(s) {
-      if (hold) queued = { ...s };
-      else size = { ...s };
+      writes += 1;
+      size = { ...s };
     },
     async setPosition(p) {
+      writes += 1;
       pos = { ...p };
     },
   };
@@ -539,17 +503,200 @@ test("combined: edge open + delayed size keeps the intent through the delayed AC
   assert.equal(closed1.ok, true);
   assert.equal(appliedMascot(closed1).x, 640);
 
-  hold = true; // the open size applies late
+  const writesBefore = writes;
   const open = await controller.fit("open");
-  assert.deepEqual(open, { ok: false, reason: "geometry-unconfirmed" });
-  size = { ...queued }; // delayed size lands
-  hold = false;
+  assert.deepEqual(
+    open,
+    {
+      ok: false,
+      reason: "placement-impossible",
+      arcPosition: "top",
+      visibleOffScreen: { left: 0, top: 0, right: 6, bottom: 0 },
+    },
+    "expected an explicit placement-impossible escalation",
+  );
+  assert.equal(writes, writesBefore, "escalated fit must not write");
 
   const closed2 = await controller.fit("collapsed");
-  assert.equal(closed2.ok, true, `closed after delayed ACK failed: ${JSON.stringify(closed2)}`);
-  // The open op's intent (640) survived the delayed ACK; close restores it.
-  assert.equal(appliedMascot(closed2).x, 640, "intent lost through the delayed ACK");
+  assert.equal(closed2.ok, true);
+  assert.equal(appliedMascot(closed2).x, 640, "anchor disturbed by the escalation");
   assert.deepEqual(closed2.window, closed1.window);
+});
+
+test("adaptive flip + delayed size keeps the anchor through the delayed ACK", async () => {
+  // Review probe r9: mascot 51 + preferred left arc near the left edge —
+  // the open fit flips left -> right; with the size applied LATE the
+  // delayed ACK used to skip the pin bookkeeping, the controller read the
+  // flipped layout with the OLD pin, mistook its own flip for a drag and
+  // clobbered the anchor (400,4) -> (462,79). The full layout context now
+  // rides in pending and one finalizer completes both ACK paths.
+  const st = { pos: { x: 30, y: 300 }, size: { width: 55, height: 59 } };
+  let sizeLag = 0;
+  let sizePrev = { ...st.size };
+  const surface = {
+    setLag: (n) => {
+      sizeLag = n;
+    },
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      if (sizeLag > 0) {
+        sizeLag -= 1;
+        return { ...sizePrev };
+      }
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      sizePrev = { ...st.size };
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: {
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      arcPosition: "left",
+    },
+    confirmAttempts: 3,
+  });
+
+  const anchorOf = (r) => ({ x: r.applied.position.x + r.pinLocal.x, y: r.applied.position.y + r.pinLocal.y });
+
+  const closed1 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  // First-fit adoption: the mascot sits at (34,304) inside the 55x59
+  // start window (pin right-centre) — the controller adopts exactly that.
+  assert.deepEqual(anchorOf(closed1), { x: 34, y: 304 });
+
+  // Open flips left -> right; the size applies late so the fit defers.
+  surface.setLag(5); // exceeds confirmAttempts: the open fit must defer
+  const open = await controller.fit("open");
+  assert.deepEqual(open, { ok: false, reason: "geometry-unconfirmed" });
+  surface.setLag(0);
+
+  const closed2 = await controller.fit("collapsed");
+  assert.equal(closed2.ok, true, `closed after delayed flip ACK failed: ${JSON.stringify(closed2)}`);
+  assert.deepEqual(
+    anchorOf(closed2),
+    { x: 34, y: 304 },
+    "anchor clobbered through the delayed flip ACK",
+  );
+  // And the next open works normally again (no permanent unconfirmed state).
+  const open2 = await controller.fit("open");
+  assert.equal(open2.ok, true, `open after recovery failed: ${JSON.stringify(open2)}`);
+  assert.equal(open2.arcPosition, "right");
+  assert.deepEqual(anchorOf(open2), { x: 34, y: 304 });
+});
+
+test("adaptive flip + delayed move + drag at scale 1.5 keeps the anchor", async () => {
+  // Mascot 51 + preferred left arc at (60,675) scale 1.5: opening flips
+  // left -> right (the left arc would be cut at the left edge). The move
+  // write of the fit lands LATE (reads lag behind the write for a few
+  // samples) — the delayed ACK must complete the flip bookkeeping (pin
+  // included) and the dragged anchor must survive the following fits.
+  const st = { pos: { x: 60, y: 675 }, size: { width: 82, height: 88 } };
+  let lag = 0;
+  let oldPos = { ...st.pos };
+  let posSnap = null;
+  let lagOverride = null;
+  const surface = {
+    setLag: (n) => {
+      lagOverride = n; // one-shot: consumed by the next write
+    },
+    // inner and outer position reads must share ONE snapshot per readOnce —
+    // a lagging inner with a live outer would fabricate a shadow offset.
+    async innerPosition() {
+      posSnap = lag > 0 ? ((lag -= 1), { ...oldPos }) : { ...st.pos };
+      return { ...posSnap };
+    },
+    async outerPosition() {
+      return posSnap ? { ...posSnap } : { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1.5;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1200, height: 900 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      oldPos = { ...st.pos };
+      lag = lagOverride ?? 1; // default: verify outlives the lag, the write ACKs
+      lagOverride = null;
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: {
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      arcPosition: "left",
+    },
+    confirmAttempts: 2,
+  });
+
+  const anchorOf = (r) => ({
+    x: r.applied.position.x + r.pinLocal.x,
+    y: r.applied.position.y + r.pinLocal.y,
+  });
+
+  const closed1 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  const anchor1 = anchorOf(closed1); // first-fit adoption of the rendered spot
+
+  // Open flips left -> right; hold the reads stale past the confirm budget
+  // so the fit defers, then let the delayed move land.
+  surface.setLag(3); // the open verify burns 2, leaving 1 <= confirmAttempts - 1
+  const open = await controller.fit("open");
+  assert.deepEqual(open, { ok: false, reason: "geometry-unconfirmed" });
+  surface.setLag(0);
+
+  const closed1b = await controller.fit("collapsed");
+  assert.equal(closed1b.ok, true, `closed after delayed flip ACK failed: ${JSON.stringify(closed1b)}`);
+  assert.deepEqual(
+    anchorOf(closed1b),
+    anchor1,
+    "anchor clobbered through the delayed flip ACK",
+  );
+
+  // User drags +100 px; the next open/closed keep the dragged anchor.
+  st.pos = { x: st.pos.x + 100, y: st.pos.y };
+  const open2 = await controller.fit("open");
+  assert.equal(open2.ok, true, `open after drag failed: ${JSON.stringify(open2)}`);
+  // Away from the edge the preferred arc fits again — the side adapts.
+  assert.equal(open2.arcPosition, "left");
+  assert.deepEqual(anchorOf(open2), { x: anchor1.x + 100, y: anchor1.y });
+
+  st.pos = { x: st.pos.x + 60, y: st.pos.y };
+  const closed2 = await controller.fit("collapsed");
+  assert.equal(closed2.ok, true);
+  assert.deepEqual(anchorOf(closed2), { x: anchor1.x + 160, y: anchor1.y });
 });
 
 test("integer-native position boundary: odd mascot, side arc, fractional scales", async () => {
@@ -559,7 +706,7 @@ test("integer-native position boundary: odd mascot, side arc, fractional scales"
   // deferred forever. The union clamp must shift in the containment
   // direction with integer math: every write is integral and verified.
   function makeRun(scale) {
-    const state = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+    const state = { pos: { x: 300, y: 300 }, size: { width: 82, height: 88 } };
     const writes = [];
     const surface = {
       state,

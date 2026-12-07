@@ -628,6 +628,11 @@ export interface MascotWindowFitController {
    * device px in the CURRENT window). Defers (no success, one write pair)
    * while a previous write is unconfirmed or reads are unstable; external
    * drags detected before writing rebase the anchor to reality.
+   *
+   * Overlapping calls are SERIALIZED: each fit runs its full
+   * confirm → read → write → verify transaction before the next one
+   * starts, so queueing fits from concurrent lifecycle events is safe and
+   * every result describes an operation that really owned the window.
    */
   fit(
     state: MascotFitState,
@@ -703,8 +708,10 @@ export function createMascotWindowFit(
     lastPin = op.pinAfter;
   };
 
-  return {
-    async fit(state, extraRects) {
+  const runFit = async (
+    state: MascotFitState,
+    extraRects?: readonly PhysicalRect[],
+  ): Promise<MascotWindowFitControllerResult> => {
       // 1. Confirm our own previous write, if it is still pending. The
       // original target stays pending until the reads show it — a delayed
       // move/size application is picked up here (never rebased away).
@@ -837,6 +844,25 @@ export function createMascotWindowFit(
           size: { width: target.width, height: target.height },
         },
       };
+  };
+
+  // ONE transaction at a time: `pending`, `intent`, `expected` and
+  // `lastPin` are shared mutable state owned across the whole
+  // confirm → read → write → verify cycle. Overlapping calls used to
+  // interleave (both passing the pending check, one's ACK clearing the
+  // other's pending mid-verify) and crash on a null pending while the
+  // other reported geometry the surface had already replaced (review
+  // probe r12). Strict serialization makes queued fits genuinely safe;
+  // every caller keeps its own result.
+  let queue: Promise<unknown> = Promise.resolve();
+  return {
+    fit(state, extraRects) {
+      const next = queue.then(
+        () => runFit(state, extraRects),
+        () => runFit(state, extraRects),
+      );
+      queue = next.catch(() => undefined);
+      return next;
     },
   };
 }

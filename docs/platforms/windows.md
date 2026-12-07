@@ -280,9 +280,11 @@ const fit = createMascotWindowFit({
   config: { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 },
 });
 
-// Result-driven menu lifecycle. Queueing fits is safe (they defer while
-// the window manager is still acknowledging the previous write), but a
-// deferred fit MUST be retried through the SAME handler: the chosen
+// Result-driven menu lifecycle. The controller SERIALIZES overlapping
+// fits internally (each runs its full confirm → write → verify
+// transaction before the next starts), so firing fits from concurrent
+// lifecycle events cannot interleave on the controller state — but a
+// deferred fit MUST still be retried through the SAME handler: the chosen
 // side/pin can differ from the configured one on ANY success — the first
 // open, a retry, a close, a refit — and the host must re-mirror the CSS
 // pin each time or the rendered mascot drifts off the anchor.
@@ -314,16 +316,30 @@ async function settleFit(
   return false;
 }
 
-// Open: the handler applies the chosen pin before the menu shows.
-const opened = await settleFit("open");
+// Route ALL lifecycle events (fits AND their animations) through one
+// serial queue so ordering is explicit: a close event animates first,
+// then collapses — never back-to-back open → collapse.
+const lifecycle: (() => Promise<void>)[] = [];
+let draining = false;
+function enqueue(step: () => Promise<void>): void {
+  lifecycle.push(step);
+  if (!draining) {
+    draining = true;
+    void (async () => {
+      while (lifecycle.length) await lifecycle.shift()!();
+      draining = false;
+    })();
+  }
+}
 
-// Close: play the closing animation FIRST, then collapse — never fire
-// open and collapse back to back, or the menu hides while the window is
-// still flipping between layouts.
-async function closeMenu(): Promise<void> {
+// A menu-open event, then (later, however fast) a menu-close event:
+enqueue(async () => {
+  await settleFit("open");
+});
+enqueue(async () => {
   await playMenuCloseAnimation();
   await settleFit("collapsed");
-}
+});
 ```
 
 Keep the mascot's CSS pin matching the CHOSEN arc side (arc `top` →

@@ -1181,3 +1181,173 @@ test("docs recipe: deferred open -> retry success -> close at scale 1.5 keeps th
     [host.cssAnchorOf(closed.r).x, host.cssAnchorOf(closed.r).y],
   );
 });
+
+test("overlapping open/close serialize: no shared-pending crash, no false success (review rework-12)", async () => {
+  // Review probe r12: two fits fired concurrently used to interleave on
+  // the shared mutable pending — one ACK cleared the other's pending
+  // mid-verify (TypeError on null) while the other reported geometry the
+  // surface had already replaced.
+  const st = { pos: { x: 300, y: 300 }, size: { width: 296, height: 296 } };
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1920, height: 1080 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 96, radius: 61, itemSize: 44, headGap: 12, menuPad: 4 },
+    confirmAttempts: 3,
+  });
+
+  const settled = await Promise.allSettled([
+    controller.fit("open"),
+    controller.fit("collapsed"),
+  ]);
+  for (const s of settled) {
+    assert.equal(s.status, "fulfilled", `concurrent fit rejected: ${JSON.stringify(s)}`);
+  }
+  const results = settled.map((s) => s.value);
+  assert.deepEqual(
+    results.map((r) => r.ok),
+    [true, true],
+    JSON.stringify(results),
+  );
+  // Every result describes an operation that REALLY owned the window: the
+  // last transaction's applied geometry equals the surface state.
+  const last = results[results.length - 1];
+  assert.deepEqual(last.applied.position, st.pos);
+  assert.deepEqual(last.applied.size, st.size);
+
+  // The controller stays fully usable after the overlap.
+  const again = await controller.fit("collapsed");
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.deepEqual(again.applied.position, st.pos);
+  assert.deepEqual(again.applied.size, st.size);
+});
+
+test("three-way concurrent fits with delayed setters settle cleanly (review rework-12)", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  let lag = 0;
+  let oldPos = { ...st.pos };
+  let posSnap = null;
+  let lagOverride = null;
+  const surface = {
+    setLag: (n) => {
+      lagOverride = n;
+    },
+    async innerPosition() {
+      posSnap = lag > 0 ? ((lag -= 1), { ...oldPos }) : { ...st.pos };
+      return { ...posSnap };
+    },
+    async outerPosition() {
+      return posSnap ? { ...posSnap } : { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      oldPos = { ...st.pos };
+      lag = lagOverride ?? 1;
+      lagOverride = null;
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 2,
+  });
+
+  surface.setLag(2); // every write's verify burns the lag: transactions defer
+  const settled = await Promise.allSettled([
+    controller.fit("open"),
+    controller.fit("collapsed"),
+    controller.fit("open"),
+  ]);
+  for (const s of settled) {
+    assert.equal(s.status, "fulfilled", `3-way concurrent fit rejected: ${JSON.stringify(s)}`);
+  }
+  // Results are fit outcomes (success or honest defer), never crashes.
+  for (const r of settled.map((s) => s.value)) {
+    assert.equal(r.ok === true || r.reason === "geometry-unconfirmed", true, JSON.stringify(r));
+  }
+  // After the overlap the controller still converges to the surface.
+  const final = await controller.fit("collapsed");
+  assert.equal(final.ok, true, JSON.stringify(final));
+  assert.deepEqual(final.applied.position, st.pos);
+  assert.deepEqual(final.applied.size, st.size);
+  const anchor = { x: final.applied.position.x + final.pinLocal.x, y: final.applied.position.y + final.pinLocal.y };
+  assert.equal(anchor.y, 4); // the (400,4) anchor survived the 3-way overlap
+});
+
+test("a rejected write rejects its fit but never poisons the queue (review rework-12)", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  let failPosition = true;
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      if (failPosition) throw new Error("surface rejected the position write");
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  await assert.rejects(
+    controller.fit("open"),
+    /surface rejected the position write/,
+  );
+  // The queue survived: the next fit runs and converges.
+  failPosition = false;
+  const next = await controller.fit("collapsed");
+  assert.equal(next.ok, true, JSON.stringify(next));
+  assert.deepEqual(next.applied.position, st.pos);
+  assert.deepEqual(next.applied.size, st.size);
+});

@@ -28,7 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are picked up, stale/torn reads never rebased away), issues one write pair per fit,
   and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of anchoring on
   unconfirmed reads — a success is only returned for a verified write. External drags
-  are detected before writing and rebase the anchor to reality. Unions extending past
+  are detected before writing and rebase the anchor to reality. Overlapping fits are
+  serialized — each owns the full confirm → write → verify transaction before the next
+  starts, so concurrent lifecycle events cannot interleave on the controller state.
+  Unions extending past
   the pin edge are refused (`union-extends-past-pin`); a fit whose visible union
   cannot fit ANY arc side on-screen escalates `placement-impossible` (nothing
   written, mascot untouched — the host keeps the menu closed). Window-local extras

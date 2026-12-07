@@ -280,27 +280,50 @@ const fit = createMascotWindowFit({
   config: { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 },
 });
 
-// Result-driven menu lifecycle (queueing fits is safe: they defer while
-// the window manager is still acknowledging the previous one). A fit that
-// could not verify its write defers — retry it; a placement-impossible
-// result means NO arc side fits on-screen at the current anchor: keep the
-// menu closed (nothing was written, the mascot is untouched) and retry on
-// the next anchor change.
-const openResult = await fit.fit("open");
-if (openResult.ok) {
-  // Mirror the chosen layout BEFORE showing the menu: the returned
-  // arcPosition/pin may differ from the configured side near screen edges.
-  setMascotCssPin(openResult.arcPosition); // e.g. bottom arc -> left:50%; top:0
-  showMenu();
-} else if (openResult.reason === "placement-impossible") {
-  // Explicit limitation: no side fits here — do NOT open a menu that
-  // would be screen-cut. Nothing moved; retry on the next anchor change.
-} else {
-  // "geometry-unconfirmed" | "geometry-unstable": window manager reads
-  // did not settle — retry the same fit.
-  await fit.fit("open");
+// Result-driven menu lifecycle. Queueing fits is safe (they defer while
+// the window manager is still acknowledging the previous write), but a
+// deferred fit MUST be retried through the SAME handler: the chosen
+// side/pin can differ from the configured one on ANY success — the first
+// open, a retry, a close, a refit — and the host must re-mirror the CSS
+// pin each time or the rendered mascot drifts off the anchor.
+async function settleFit(
+  state: "open" | "collapsed",
+  extraRects?: { x: number; y: number; width: number; height: number }[],
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fit.fit(state, extraRects);
+    if (r.ok) {
+      // Apply the CHOSEN layout on EVERY success, then the menu state.
+      setMascotCssPin(r.arcPosition); // e.g. bottom arc -> left:50%; top:0
+      if (state === "open") showMenu();
+      else hideMenu();
+      return true;
+    }
+    if (
+      r.reason === "placement-impossible" ||
+      r.reason === "union-extends-past-pin"
+    ) {
+      // TERMINAL: nothing was written, the mascot is untouched. No side
+      // fits on-screen here (or the union cannot be shown by any pinned
+      // layout) — keep the menu closed; retry on the next anchor change.
+      return false;
+    }
+    // "geometry-unconfirmed" | "geometry-unstable": the reads did not
+    // settle — bounded retry through this same handler.
+  }
+  return false;
 }
-await fit.fit("collapsed");
+
+// Open: the handler applies the chosen pin before the menu shows.
+const opened = await settleFit("open");
+
+// Close: play the closing animation FIRST, then collapse — never fire
+// open and collapse back to back, or the menu hides while the window is
+// still flipping between layouts.
+async function closeMenu(): Promise<void> {
+  await playMenuCloseAnimation();
+  await settleFit("collapsed");
+}
 ```
 
 Keep the mascot's CSS pin matching the CHOSEN arc side (arc `top` →

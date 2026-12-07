@@ -987,3 +987,197 @@ test("delayed flip ACK then inside-mascot extra at scale 1.5 (review rework-10)"
   const anchorOf = (r) => ({ x: r.applied.position.x + r.pinLocal.x, y: r.applied.position.y + r.pinLocal.y });
   assert.deepEqual(anchorOf(collapse), anchor1, "anchor drifted through delayed flip + extra");
 });
+
+// --- Host lifecycle recipe (docs windows.md §5.3) as executable code ---
+// The host renders the mascot at its CSS pin INSIDE the applied window;
+// the rendered anchor is computed from the APPLIED window rect and the
+// CURRENT css pin state — never from result.pinLocal automatically. The
+// recipe's success handler must re-apply the chosen side on EVERY success
+// (first open, retry, close, refit) or the rendered mascot drifts.
+const PIN_BY_ARC_TEST = { top: "bottom", bottom: "top", left: "right", right: "left" };
+const pinLocalFor = (pin, w, h, M) =>
+  pin === "top"
+    ? { x: (w - M) / 2, y: 0 }
+    : pin === "bottom"
+      ? { x: (w - M) / 2, y: h - M }
+      : pin === "left"
+        ? { x: 0, y: (h - M) / 2 }
+        : { x: w - M, y: (h - M) / 2 };
+
+/** The docs §5.3 `settleFit` handler over a public controller. */
+function makeHost(controller, M) {
+  const host = { cssPin: null, menuOpen: false };
+  const settle = async (state, extraRects) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await controller.fit(state, extraRects);
+      if (r.ok) {
+        host.cssPin = PIN_BY_ARC_TEST[r.arcPosition]; // EVERY success
+        host.menuOpen = state === "open";
+        return { settled: true, r };
+      }
+      if (r.reason === "placement-impossible" || r.reason === "union-extends-past-pin") {
+        return { settled: false, r }; // terminal: menu state untouched
+      }
+      // geometry-unconfirmed / geometry-unstable -> bounded retry
+    }
+    return { settled: false, r: { ok: false, reason: "geometry-unconfirmed" } };
+  };
+  // Rendered CSS anchor from the applied window rect + current css pin.
+  host.cssAnchorOf = (r) => {
+    const pl = pinLocalFor(host.cssPin, r.window.width, r.window.height, M);
+    return { x: r.window.x + pl.x, y: r.window.y + pl.y };
+  };
+  return { host, settle };
+}
+
+test("docs recipe: flip -> close keeps the CSS anchor (400,4) on EVERY success", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+  const { host, settle } = makeHost(controller, 51);
+
+  const open = await settle("open");
+  assert.equal(open.settled, true, JSON.stringify(open.r));
+  assert.equal(open.r.arcPosition, "bottom"); // adaptive flip at the top edge
+  assert.equal(host.cssPin, "top");
+  assert.equal(host.menuOpen, true);
+  assert.deepEqual(host.cssAnchorOf(open.r), {
+    x: open.r.mascotScreen.x,
+    y: open.r.mascotScreen.y,
+  });
+
+  // Close (closing animation elided): collapse flips BACK to the
+  // preferred side — the handler re-applies the pin on this success too.
+  const close = await settle("collapsed");
+  assert.equal(close.settled, true, JSON.stringify(close.r));
+  assert.equal(close.r.arcPosition, "left"); // back to the preferred side
+  assert.equal(host.cssPin, "right");
+  assert.equal(host.menuOpen, false);
+  assert.deepEqual(host.cssAnchorOf(close.r), { x: 400, y: 4 });
+  assert.deepEqual(host.cssAnchorOf(close.r), {
+    x: close.r.mascotScreen.x,
+    y: close.r.mascotScreen.y,
+  });
+
+  // The OLD recipe (apply the pin on the first success only, ignore the
+  // collapse result) drifts the rendered mascot: css pin stays "top" over
+  // the collapsed right-pin window -> (398,0) instead of (400,4).
+  host.cssPin = "top";
+  assert.deepEqual(host.cssAnchorOf(close.r), { x: 398, y: 0 });
+  assert.notDeepEqual(host.cssAnchorOf(close.r), {
+    x: close.r.mascotScreen.x,
+    y: close.r.mascotScreen.y,
+  });
+
+  // Terminal pin violations never touch the menu state.
+  host.menuOpen = true;
+  const bad = await settle("open", [{ x: -300, y: -300, width: 500, height: 600 }]);
+  assert.equal(bad.settled, false);
+  assert.equal(bad.r.reason, "union-extends-past-pin");
+  assert.equal(host.menuOpen, true, "terminal failure must not toggle the menu");
+});
+
+test("docs recipe: deferred open -> retry success -> close at scale 1.5 keeps the CSS anchor", async () => {
+  const st = { pos: { x: 60, y: 675 }, size: { width: 82, height: 88 } };
+  let lag = 0;
+  let oldPos = { ...st.pos };
+  let posSnap = null;
+  let lagOverride = null;
+  const surface = {
+    setLag: (n) => {
+      lagOverride = n;
+    },
+    async innerPosition() {
+      posSnap = lag > 0 ? ((lag -= 1), { ...oldPos }) : { ...st.pos };
+      return { ...posSnap };
+    },
+    async outerPosition() {
+      return posSnap ? { ...posSnap } : { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1.5;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1200, height: 900 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      oldPos = { ...st.pos };
+      lag = lagOverride ?? 1;
+      lagOverride = null;
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 2,
+  });
+  const { host, settle } = makeHost(controller, Math.round(51 * 1.5));
+
+  const first = await settle("collapsed");
+  assert.equal(first.settled, true);
+  assert.deepEqual(host.cssAnchorOf(first.r), {
+    x: first.r.mascotScreen.x,
+    y: first.r.mascotScreen.y,
+  });
+
+  // The open write lands late: the first settle attempt defers and the
+  // SAME handler retries it — the retry success applies the flipped pin
+  // and shows the menu.
+  surface.setLag(3);
+  const opened = await settle("open");
+  assert.equal(opened.settled, true, JSON.stringify(opened.r));
+  assert.equal(opened.r.arcPosition, "right"); // flip away from the left edge
+  assert.equal(host.cssPin, "left");
+  assert.equal(host.menuOpen, true);
+  assert.deepEqual(host.cssAnchorOf(opened.r), {
+    x: opened.r.mascotScreen.x,
+    y: opened.r.mascotScreen.y,
+  });
+
+  // Close: back to the preferred side, anchor bit-exact through the flip.
+  const closed = await settle("collapsed");
+  assert.equal(closed.settled, true, JSON.stringify(closed.r));
+  assert.equal(closed.r.arcPosition, "left");
+  assert.equal(host.menuOpen, false);
+  assert.deepEqual(host.cssAnchorOf(closed.r), {
+    x: closed.r.mascotScreen.x,
+    y: closed.r.mascotScreen.y,
+  });
+  assert.deepEqual(
+    [host.cssAnchorOf(first.r).x, host.cssAnchorOf(first.r).y],
+    [host.cssAnchorOf(closed.r).x, host.cssAnchorOf(closed.r).y],
+  );
+});

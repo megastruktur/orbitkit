@@ -781,3 +781,209 @@ test("integer-native position boundary: odd mascot, side arc, fractional scales"
     );
   }
 });
+
+test("extras normalize against the CURRENT layout after an adaptive flip (review rework-10)", async () => {
+  // Review probe r10: open flips to arc bottom (pin top) at the top edge;
+  // a 10x10 transient INSIDE the mascot expressed in CURRENT window coords
+  // used to be normalized by the CONFIGURED side's pin and produced a
+  // false placement-impossible that blocked refit and collapse alike.
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  const closed1 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  const open = await controller.fit("open");
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.equal(open.arcPosition, "bottom"); // adaptive flip at the top edge
+  assert.deepEqual(open.pinLocal, { x: 62, y: 0 });
+
+  // Transient fully inside the mascot, CURRENT window coordinates.
+  const extra = { x: open.pinLocal.x + 10, y: open.pinLocal.y + 10, width: 10, height: 10 };
+  const refit = await controller.fit("open", [extra]);
+  assert.equal(refit.ok, true, `refit with inside-mascot extra failed: ${JSON.stringify(refit)}`);
+  // The rect adds no extent: same target window as the plain open.
+  assert.deepEqual(refit.window, open.window);
+  assert.equal(refit.mascotScreen.x, open.mascotScreen.x);
+  assert.equal(refit.mascotScreen.y, open.mascotScreen.y);
+
+  // Collapse with the same visible transient keeps it covered and the
+  // mascot bit-exact.
+  const collapse = await controller.fit("collapsed", [extra]);
+  assert.equal(collapse.ok, true, `collapse with extra failed: ${JSON.stringify(collapse)}`);
+  assert.deepEqual(collapse.mascotScreen, open.mascotScreen);
+  const covered = (rect) =>
+    rect.x >= collapse.window.x &&
+    rect.y >= collapse.window.y &&
+    rect.x + rect.width <= collapse.window.x + collapse.window.width &&
+    rect.y + rect.height <= collapse.window.y + collapse.window.height;
+  assert.ok(
+    covered({ x: collapse.window.x + collapse.pinLocal.x + 10, y: collapse.window.y + collapse.pinLocal.y + 10, width: 10, height: 10 }),
+    "inside-mascot extra escaped the collapsed window",
+  );
+});
+
+test("asymmetric badge in CURRENT coords grows the refit, then collapse keeps it (review rework-10)", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  await controller.fit("collapsed");
+  const open = await controller.fit("open");
+  assert.equal(open.ok, true);
+  // Badge 20px right of the mascot, CURRENT window coordinates: the union
+  // now extends beyond the mascot, and the fit must GROW to cover it.
+  const badge = {
+    x: open.pinLocal.x + 51 + 20,
+    y: open.pinLocal.y + 10,
+    width: 12,
+    height: 12,
+  };
+  const refit = await controller.fit("open", [badge]);
+  assert.equal(refit.ok, true, `badge refit failed: ${JSON.stringify(refit)}`);
+  assert.equal(refit.mascotScreen.x, open.mascotScreen.x, "mascot moved on badge refit");
+  assert.equal(refit.mascotScreen.y, open.mascotScreen.y, "mascot moved on badge refit");
+  // The badge is actually visible: inside the applied window...
+  const badgeScreen = { x: refit.window.x + badge.x, y: refit.window.y + badge.y, width: 12, height: 12 };
+  assert.ok(
+    badgeScreen.x + 12 <= refit.window.x + refit.window.width,
+    `badge clipped on the right: ${JSON.stringify({ badgeScreen, window: refit.window })}`,
+  );
+  // ...and reported by the union.
+  assert.ok(
+    refit.contentUnion.x + refit.contentUnion.width >= badgeScreen.x + 12 - 0.5,
+    `union missed the badge: ${JSON.stringify({ contentUnion: refit.contentUnion, badgeScreen })}`,
+  );
+
+  const collapse = await controller.fit("collapsed", [badge]);
+  assert.equal(collapse.ok, true, `collapse with badge failed: ${JSON.stringify(collapse)}`);
+  assert.deepEqual(collapse.mascotScreen, open.mascotScreen);
+});
+
+test("delayed flip ACK then inside-mascot extra at scale 1.5 (review rework-10)", async () => {
+  const st = { pos: { x: 60, y: 675 }, size: { width: 82, height: 88 } };
+  let lag = 0;
+  let oldPos = { ...st.pos };
+  let posSnap = null;
+  let lagOverride = null;
+  const surface = {
+    setLag: (n) => {
+      lagOverride = n; // one-shot: consumed by the next write
+    },
+    // inner and outer position reads must share ONE snapshot per readOnce.
+    async innerPosition() {
+      posSnap = lag > 0 ? ((lag -= 1), { ...oldPos }) : { ...st.pos };
+      return { ...posSnap };
+    },
+    async outerPosition() {
+      return posSnap ? { ...posSnap } : { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1.5;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1200, height: 900 };
+    },
+    async setSize(s) {
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      oldPos = { ...st.pos };
+      lag = lagOverride ?? 1;
+      lagOverride = null;
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 2,
+  });
+
+  const closed1 = await controller.fit("collapsed");
+  assert.equal(closed1.ok, true);
+  const anchor1 = {
+    x: closed1.applied.position.x + closed1.pinLocal.x,
+    y: closed1.applied.position.y + closed1.pinLocal.y,
+  };
+
+  // Open flips; the move lands late -> defer, then the delayed ACK lands.
+  surface.setLag(3);
+  const open = await controller.fit("open");
+  assert.deepEqual(open, { ok: false, reason: "geometry-unconfirmed" });
+  surface.setLag(0);
+  const open2 = await controller.fit("open");
+  assert.equal(open2.ok, true, `delayed-flip recovery failed: ${JSON.stringify(open2)}`);
+
+  // After the delayed flip ACK the controller knows the CURRENT pin; an
+  // inside-mascot extra in the flipped window's coords must not fail.
+  const extra = { x: open2.pinLocal.x + 8, y: open2.pinLocal.y + 8, width: 10, height: 10 };
+  const refit = await controller.fit("open", [extra]);
+  assert.equal(refit.ok, true, `delayed refit with extra failed: ${JSON.stringify(refit)}`);
+  assert.deepEqual(
+    { x: refit.mascotScreen.x, y: refit.mascotScreen.y },
+    { x: open2.mascotScreen.x, y: open2.mascotScreen.y },
+  );
+  assert.deepEqual(refit.window, open2.window);
+
+  // Collapse with the extra: mascot holds the delayed-flip anchor.
+  const collapse = await controller.fit("collapsed", [extra]);
+  assert.equal(collapse.ok, true, `delayed collapse with extra failed: ${JSON.stringify(collapse)}`);
+  const anchorOf = (r) => ({ x: r.applied.position.x + r.pinLocal.x, y: r.applied.position.y + r.pinLocal.y });
+  assert.deepEqual(anchorOf(collapse), anchor1, "anchor drifted through delayed flip + extra");
+});

@@ -187,6 +187,69 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     expect(fit.window.width).toBeGreaterThan(112);
     expect(fit.window.height).toBe(104);
   });
+
+  it("normalizes extras against currentPin after an adaptive flip", () => {
+    // Review rework-10 finding: window-local extras must be normalized by
+    // the CURRENT layout's pin, not the configured side's. Simulate the
+    // flipped open window (arc bottom → pin top, mascot at pinLocal
+    // (62,0), review probe numbers) and pass a rect fully inside the
+    // mascot expressed in CURRENT window coordinates.
+    const flipped = mascotWindowFit({
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      scale: 1,
+      arcPosition: "left",
+      state: "open",
+      window: { x: 396, y: 0, width: 55, height: 59 },
+      workArea: { x: 0, y: 0, width: 800, height: 600 },
+    });
+    if (!flipped.ok) return expect.unreachable();
+    expect(flipped.pin).toBe("top"); // adaptive flip: arc bottom, pin top
+
+    const insideMascot = {
+      x: flipped.pinLocal.x + 10,
+      y: flipped.pinLocal.y + 10,
+      width: 10,
+      height: 10,
+    };
+    // Refit of the SAME open state must succeed: the rect adds no extent.
+    const refit = mascotWindowFit({
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      scale: 1,
+      arcPosition: "left",
+      state: "open",
+      window: flipped.window,
+      workArea: { x: 0, y: 0, width: 800, height: 600 },
+      currentPin: flipped.pin,
+      extraRects: [insideMascot],
+    });
+    expect(refit).toMatchObject({ ok: true, arcPosition: flipped.arcPosition });
+
+    // Omitting currentPin assumes the configured side's pin (right), so the
+    // same rect sits 58px right of the mascot and legitimately needs room.
+    const stale = mascotWindowFit({
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      scale: 1,
+      arcPosition: "left",
+      state: "collapsed",
+      window: flipped.window,
+      workArea: { x: 0, y: 0, width: 800, height: 600 },
+      extraRects: [insideMascot],
+    });
+    if (!stale.ok) return expect.unreachable();
+    expect(stale.window.width).toBeGreaterThan(55);
+  });
 });
 
 describe("mascotWindowFit: side arcs pin horizontally (MEGA-245 C1)", () => {

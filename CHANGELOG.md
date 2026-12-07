@@ -29,7 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of anchoring on
   unconfirmed reads — a success is only returned for a verified write. External drags
   are detected before writing and rebase the anchor to reality. Unions extending past
-  the pin edge are refused (`union-extends-past-pin`). Regression suites: vitest unit
+  the pin edge are refused (`union-extends-past-pin`); a fit whose visible union
+  cannot fit ANY arc side on-screen escalates `placement-impossible` (nothing
+  written, mascot untouched — the host keeps the menu closed). Window-local extras
+  normalize against the CURRENT layout (`currentPin`), so transient content keeps
+  its meaning across adaptive flips. Regression suites: vitest unit
   invariants plus a `node --test` applied-cycle entrypoint
   (`pnpm --filter @orbitkit/ui test:node`) covering scale 1.0/1.5, shadow offsets,
   edge clamp + anchor restoration, side arcs, drag recovery, delayed move/size in both

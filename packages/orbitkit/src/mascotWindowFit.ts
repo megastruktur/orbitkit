@@ -104,9 +104,18 @@ export interface MascotWindowFitInput {
    * window-local DEVICE px. Unioned into both states so transient content
    * is never clipped. Must not extend past the pin edge — the pinned layout
    * cannot show it (sides that cannot show it are skipped by the adaptive
-   * search).
+   * search). Normalized against the CURRENT layout via `currentPin`.
    */
   extraRects?: readonly PhysicalRect[];
+  /**
+   * Pin of the CURRENT window layout — where the mascot actually sits in
+   * the window the reads describe. After an adaptive flip the current
+   * layout's pin differs from the configured side's pin, and window-local
+   * extra rects must be normalized against the real layout, not the
+   * preference. Omitted → the configured side's pin is assumed (windows
+   * sized by the plugin's fixed-size path or a first fit).
+   */
+  currentPin?: MascotPin;
   /**
    * INTENT anchor: device screen px of the mascot's top-left the fit should
    * hold. Omitted → the current rendered position is preserved. The mascot
@@ -274,28 +283,31 @@ export function mascotWindowFit(
     throw new RangeError(`mascotWindowFit: invalid scale ${scale}`);
   }
   const configured = input.arcPosition ?? "top";
+  // Pin of the CURRENT layout (see `currentPin`): the window the reads
+  // describe may have been laid out by an adaptive flip, not by the
+  // configured preference.
+  const currentLayoutPin: MascotPin = input.currentPin ?? PIN_BY_ARC[configured];
   // Rendered mascot box in device px, rounded once — every derived quantity
   // stays an integer.
   const M = Math.round(input.mascot * scale);
   const half = Math.round((input.itemSize * scale) / 2);
   const padDevice = Math.ceil(input.menuPad * scale);
   const headGapDevice = Math.ceil(input.headGap * scale);
-  const pin: MascotPin = PIN_BY_ARC[configured];
 
-  // Current mascot pin (device px) for the configured side — exact for
-  // on-parity windows, fractional for a host window the model will
-  // normalize with its first write.
+  // Current mascot position in the window (device px), per the CURRENT
+  // layout's pin — exact for on-parity windows, fractional for a host
+  // window the model will normalize with its first write.
   const mascotLocalNow: PhysicalPoint = {
     x:
-      pin === "left"
+      currentLayoutPin === "left"
         ? 0
-        : pin === "right"
+        : currentLayoutPin === "right"
           ? input.window.width - M
           : (input.window.width - M) / 2,
     y:
-      pin === "top"
+      currentLayoutPin === "top"
         ? 0
-        : pin === "bottom"
+        : currentLayoutPin === "bottom"
           ? input.window.height - M
           : (input.window.height - M) / 2,
   };
@@ -770,6 +782,7 @@ export function createMascotWindowFit(
         state,
         extraRects,
         anchor: { ...intent },
+        currentPin: lastPin,
         ...options.config,
       });
       if (!result.ok) return result;

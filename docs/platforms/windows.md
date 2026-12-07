@@ -161,19 +161,29 @@ adaptively picks the K7 arc side — the configured side first, then the
 remaining sides in a stable order — choosing the first side whose visible
 union fits entirely inside the monitor work area; the chosen side is
 returned as `arcPosition` and the host mirrors the CSS pin accordingly
-(pin side follows the arc side). If no side fits on-screen (the mascot is
-parked in a spot smaller than every arc), the configured side is kept: the
-mascot still never moves and the union is still fully inside the window
-(C2(b)); the menu itself may then be cut by the SCREEN edge — the user
-chose that spot, and the contract is window containment, not screen
-containment. The window itself is never clamped into the work area: its
-transparent margins may extend past the screen edge (nothing renders
-there). A union extending past every pin edge is refused
-(`union-extends-past-pin`) instead of fitted with a clipping window.
+(pin side follows the arc side). If no side fits on-screen — the mascot is
+parked in a spot smaller than every arc — the fit **fails honestly** with
+`{ ok: false, reason: "placement-impossible", arcPosition,
+visibleOffScreen }`: nothing is written, the mascot never moves, and the
+host must keep the menu closed (retry when the anchor changes — a drag may
+re-open placement space). This is an explicitly stated limitation, not a
+silent degradation: the mascot still never moves and the union is still
+fully inside the window (C2(b)), but the library will not open a menu it
+knows would be cut by the SCREEN edge. Window-local `extraRects` (speech
+bubbles, badges) are normalized against the CURRENT layout via
+`currentPin` — after an adaptive flip the current pin differs from the
+configured side's, and the controller passes its remembered pin
+automatically; omit `currentPin` only when the window was laid out by the
+configured side or by the plugin's fixed-size path. The window itself is
+never clamped into the work area: its transparent margins may extend past
+the screen edge (nothing renders there). A union extending past every pin
+edge is refused (`union-extends-past-pin`) instead of fitted with a
+clipping window.
 
 **Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
-host must integrate the controller side as the starter does — the `windowFit` math, the
-bottom-centre CSS pin (`.fit-shift`), menu open/close lifecycle hooks that queue the fits,
+host must integrate the controller side — `createMascotWindowFit` +
+`createTauriMascotFitWindow` (section 5.3 below): the per-state fit calls, the CSS pin
+mirroring the chosen arc side, menu open/close lifecycle hooks that queue the fits,
 and the window permissions from
 [section 5.4](#54-disabling-user-edge-resize).
 
@@ -270,18 +280,37 @@ const fit = createMascotWindowFit({
   config: { mascot: 96, radius: 96, itemSize: 44, headGap: 12, menuPad: 8 },
 });
 
-// On menu open / close (queueing fits is safe: they defer while the
-// window manager is still acknowledging the previous one):
-await fit.fit("open");
+// Result-driven menu lifecycle (queueing fits is safe: they defer while
+// the window manager is still acknowledging the previous one). A fit that
+// could not verify its write defers — retry it; a placement-impossible
+// result means NO arc side fits on-screen at the current anchor: keep the
+// menu closed (nothing was written, the mascot is untouched) and retry on
+// the next anchor change.
+const openResult = await fit.fit("open");
+if (openResult.ok) {
+  // Mirror the chosen layout BEFORE showing the menu: the returned
+  // arcPosition/pin may differ from the configured side near screen edges.
+  setMascotCssPin(openResult.arcPosition); // e.g. bottom arc -> left:50%; top:0
+  showMenu();
+} else if (openResult.reason === "placement-impossible") {
+  // Explicit limitation: no side fits here — do NOT open a menu that
+  // would be screen-cut. Nothing moved; retry on the next anchor change.
+} else {
+  // "geometry-unconfirmed" | "geometry-unstable": window manager reads
+  // did not settle — retry the same fit.
+  await fit.fit("open");
+}
 await fit.fit("collapsed");
 ```
 
-Keep the mascot's CSS pin matching the arc side (arc `top` →
+Keep the mascot's CSS pin matching the CHOSEN arc side (arc `top` →
 `left:50%; bottom:0`; arc `left` → `right:0; top:50%`; etc.), feed it
 CLIENT-area geometry (the adapter does), and grant the permissions from
-section 5.4. The starter
-(`examples/starter/src/orbitkit.config.json`, `src/views/MascotView.svelte`) remains
-the reference integration.
+section 5.4. Note on the starter: `examples/starter` predates the adaptive
+library API and still drives its own `windowFit` module — it is the
+reference for the TAURI wiring (permissions, CSS pin, menu lifecycle
+hooks), while `createMascotWindowFit` + `createTauriMascotFitWindow` are
+the reference implementation of the adaptive per-state fit itself.
 
 With that integration the collapsed window shrinks to mascot + `menuPad` (112×104 for a
 96 px mascot with no visible bubble/badge) and grows by the menu size only while the

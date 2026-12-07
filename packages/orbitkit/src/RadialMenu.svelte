@@ -59,12 +59,15 @@
       : undefined
   );
 
-  // K7 arc-anchor: shift the container so the arc centre sits headGap px above
-  // the mascot's top edge, centred on the mascot bounds.
+  // K7 arc-anchor: shift the container so the arc centre sits headGap px
+  // from the anchor edge on the CONFIGURED side (the adaptive fit flips
+  // the side near screen edges; default keeps the historical top arc).
   let origin = $derived(
     config.layout === "arc-anchor"
       ? resolveMenuOrigin(
-          anchorRect,
+          anchorRect
+            ? { ...anchorRect, position: config.arc?.position ?? "top" }
+            : anchorRect,
           config.arc?.headGap ?? DEFAULT_ARC_HEAD_GAP
         )
       : { x: 0, y: 0 }
@@ -113,10 +116,13 @@
 
   // K14: pure-CSS placement — bottom-centre for a top arc, top-centre for a
   // bottom arc, left/right for horizontal arcs, plain centred otherwise
-  // (arc-anchor is always a top arc).
+  // (arc-anchor follows the configured side; MEGA-245 adaptive flips).
   let captionArcClass = $derived.by(() => {
     if (!captionOn) return "";
-    const pos = config.layout === "arc-anchor" ? "top" : config.arc?.position;
+    // Arc layouts default to the top side (the historical K7 geometry);
+    // the adaptive fit flips the side and the class must follow.
+    const arcLayout = config.layout === "arc" || config.layout === "arc-anchor";
+    const pos = arcLayout ? (config.arc?.position ?? "top") : config.arc?.position;
     if (pos === "top") return "orbitkit-caption-arc-top";
     if (pos === "bottom") return "orbitkit-caption-arc-bottom";
     if (pos === "left") return "orbitkit-caption-arc-left";

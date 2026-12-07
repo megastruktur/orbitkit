@@ -801,6 +801,56 @@ describe("K7 arc-anchor menu", () => {
     expect(ys[2]).toBeLessThan(ys[1]);
   });
 
+  it("renders the arc on the configured side: bottom anchor places items below (MEGA-245 adaptive)", () => {
+    // The adaptive fit flips arcPosition near screen edges (top edge →
+    // bottom arc): the container centres BELOW the anchor and every item
+    // renders at or below the arc centre — nothing above the window top.
+    const config: MenuConfig = {
+      items: anchorItems(6),
+      radius: 50,
+      // start/end are overridden by resolveMenuAngles for arc layouts;
+      // the type requires them.
+      startAngle: 0,
+      endAngle: 180,
+      layout: "arc-anchor",
+      arc: { position: "bottom", span: 180, headGap: 12 },
+      itemSize: 44,
+      trigger: "click",
+    };
+
+    render(RadialMenu, {
+      props: {
+        config,
+        open: true,
+        anchorRect: anchor,
+        onselect: () => {},
+        onclose: () => {},
+      },
+    });
+
+    // Arc centre: (100 + 60/2, 200 + 80 + 12) = (130, 292) — below.
+    const menu = screen.getByRole("menu");
+    expect(menu.style.transform).toBe("translate(130px, 292px)");
+
+    const items = screen.getAllByRole("menuitem");
+    expect(items).toHaveLength(6);
+    // Whole arc renders below the arc centre point (angles 0..180).
+    for (const item of items) {
+      expect(parseFloat(item.style.top)).toBeGreaterThanOrEqual(0);
+    }
+    // Mirror symmetry about the vertical through the arc centre.
+    const xs = items.map((el) => parseFloat(el.style.left));
+    expect(xs[0] + xs[5]).toBeCloseTo(0, 5);
+    expect(xs[2] + xs[3]).toBeCloseTo(0, 5);
+    // Centre PAIR (indices 2 and 3) straddles the arc centre — the order
+    // mirrors the top arc because angles run 0..180 instead of -180..0.
+    expect(xs[2]).toBeGreaterThan(0);
+    expect(xs[3]).toBeLessThan(0);
+    const ys = items.map((el) => parseFloat(el.style.top));
+    expect(ys[2]).toBe(ys[3]);
+    expect(ys[2]).toBeGreaterThan(ys[1]); // centre pair is the deepest
+  });
+
   it("ignores anchorRect for non-arc-anchor layouts", () => {
     const config: MenuConfig = {
       items: anchorItems(4),
@@ -1079,6 +1129,12 @@ describe("K14 caption (hovered-item label mirror)", () => {
     arc: { headGap: 12 },
   };
 
+  const arcAnchorBottomConfig: MenuConfig = {
+    ...captionConfig,
+    layout: "arc-anchor",
+    arc: { position: "bottom", span: 180, headGap: 12 },
+  };
+
   function renderMenu(config: MenuConfig) {
     return render(RadialMenu, {
       props: { config, open: true, onselect: vi.fn(), onclose: vi.fn() },
@@ -1167,13 +1223,15 @@ describe("K14 caption (hovered-item label mirror)", () => {
   });
 
   it("position class follows the arc: top → arc-top, bottom → arc-bottom, otherwise centred", () => {
-    // arc-anchor is a top arc by geometry (K7), so it takes the same class.
+    // arc-anchor defaults to a top arc (K7) and follows the configured
+    // side for the adaptive flips (MEGA-245).
     const cases: Array<[MenuConfig, string]> = [
       [arcTopConfig, "orbitkit-caption-arc-top"],
       [arcBottomConfig, "orbitkit-caption-arc-bottom"],
       [arcLeftConfig, "orbitkit-caption-arc-left"],
       [arcRightConfig, "orbitkit-caption-arc-right"],
       [arcAnchorConfig, "orbitkit-caption-arc-top"],
+      [arcAnchorBottomConfig, "orbitkit-caption-arc-bottom"],
       [captionConfig, "orbitkit-caption-center"],
     ];
     for (const [config, expected] of cases) {

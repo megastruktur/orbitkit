@@ -927,7 +927,9 @@ describe("K7 withDefaults (AC1)", () => {
       },
     });
     expect(def.menu.stagger).toEqual({ openMs: 260, closeMs: 180, stepMs: 40 });
-    expect(def.menu.arc).toEqual({ headGap: 12 });
+    // MEGA-245: arc-anchor normalizes the full arc side now — the adaptive
+    // fit flips the side and the menu must follow; default stays top.
+    expect(def.menu.arc).toEqual({ position: "top", span: 180, headGap: 12 });
 
     const custom = withDefaults({
       mascot: { kind: "svg", src: "<svg></svg>" },

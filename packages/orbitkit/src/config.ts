@@ -262,7 +262,12 @@ export function withDefaults(c: DeepPartial<OrbitKitConfig>): OrbitKitConfig {
       headGap: DEFAULT_ARC_HEAD_GAP,
     };
   } else if (layout === "arc-anchor") {
+    // No explicit arc block: normalize the full side so the adaptive fit
+    // can flip `arc.position` (hosts with an explicit `arc` block are
+    // normalized by the branch above).
     arc = {
+      position: "top",
+      span: 180,
       headGap: DEFAULT_ARC_HEAD_GAP,
     };
   }

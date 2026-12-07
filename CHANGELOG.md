@@ -9,7 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **`<RadialMenu layout="arc-anchor">` follows the configured arc side**
+  (MEGA-245 proving finding): the K7 menu hardcoded a top arc —
+  `resolveMenuAngles` and the container origin pinned `position: "top"`
+  and `withDefaults` dropped `arc.position`/`arc.span` for the layout —
+  so an adaptive `createMascotWindowFit` flip (e.g. `bottom` at the top
+  screen edge) rendered the arc upward over the mascot and clipped items
+  past the window edge. `arc-anchor` now normalizes and honours
+  `arc.position`/`arc.span` (default stays `"top"`); hosts feed the
+  returned `arcPosition` back into `menu.arc.position` alongside the CSS
+  pin (docs §5.2/§5.3 updated).
+
+### Added
+
+- **Per-state mascot window fit as a library API (`@orbitkit/ui`)** — `mascotWindowFit` /
+  `createMascotWindowFit` / `createTauriMascotFitWindow` (MEGA-245): the MEGA-240 starter
+  model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
+  the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
+  right-centre pin, …), so the window always grows away from the mascot. Captain
+  decision 2026-12-07: the ORIGINAL C2(a)+(b) hold without exceptions — device-px
+  INTEGER math end to end (integral native sizes and positions) with size parity keeps
+  every centred pin on an exact device pixel, the mascot's screen rect NEVER changes
+  (no clamp shifts, no clipping; transparent window margins may extend past the screen
+  edge), and menu placement adapts: the model picks the first K7 arc side — configured
+  side first — whose visible union fits the monitor work area and returns it as
+  `arcPosition` for the host's CSS pin. The controller compensates the tao client→outer
+  shadow offset on every write, keeps
+  the original target pending until the reads ACK it (delayed move/size applications
+  are picked up, stale/torn reads never rebased away), issues one write pair per fit,
+  and defers (`geometry-unconfirmed` / `geometry-unstable`) instead of anchoring on
+  unconfirmed reads — a success is only returned for a verified write. External drags
+  are detected before writing and rebase the anchor to reality. Overlapping fits are
+  serialized — each owns the full confirm → write → verify transaction before the next
+  starts, so concurrent lifecycle events cannot interleave on the controller state.
+  Unions extending past
+  the pin edge are refused (`union-extends-past-pin`); a fit whose visible union
+  cannot fit ANY arc side on-screen escalates `placement-impossible` (nothing
+  written, mascot untouched — the host keeps the menu closed). Window-local extras
+  normalize against the CURRENT layout (`currentPin`), so transient content keeps
+  its meaning across adaptive flips. Regression suites: vitest unit
+  invariants plus a `node --test` applied-cycle entrypoint
+  (`pnpm --filter @orbitkit/ui test:node`) covering scale 1.0/1.5, shadow offsets,
+  edge clamp + anchor restoration, side arcs, drag recovery, delayed move/size in both
+  orders, fractional configs (integer native sizes), frozen-stale and torn reads, and
+  pinning the centered-layout anti-pattern (mascot drift 88→60→31 px, 25 px arc
+  clipping) that motivated the API.
 
 ## [0.4.0] — 2026-12-06
 

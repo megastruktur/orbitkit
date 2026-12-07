@@ -263,11 +263,13 @@ test("external drag after a successful fit is accepted, controller keeps working
   assert.equal(again.ok, true, "controller broken after drag recovery");
 });
 
-test("edge: mascot stays put except the visible-overflow minimum; close restores", async () => {
-  // HONEST MARKING: asserts the CURRENT policy (shift by the visible
-  // overflow, then restore on close). C2(a) zero-drift is NOT met on this
-  // extreme scenario (open still shifts -6 px at radius 96) — OPEN gap,
-  // pending captain decision; do not read this test as C2 closure.
+test("edge: mascot NEVER moves — transparent margins hang off-screen (C2(a))", async () => {
+  // Captain decision 2026-12-07: original C2(a)+(b) hold without
+  // exceptions. Opening at the screen edge keeps the mascot EXACTLY on its
+  // anchor (640); the window's transparent right margin extends past the
+  // work-area edge by design and the preferred top arc is kept (the arc's
+  // visible right edge is 6px off-SCREEN at radius 96 — window containment
+  // still holds; at radius <= ~90 nothing is off-screen at all).
   const surface = makeSurface({
     scale: 1,
     workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -283,18 +285,17 @@ test("edge: mascot stays put except the visible-overflow minimum; close restores
   assert.equal(closed2.ok, true);
 
   assert.equal(appliedMascot(closed1).x, 640);
-  // Visible arc overflows the 800px work area by 6px at this spot; the
-  // mascot shifts by exactly that (was: -14 with the old window clamp).
-  assert.equal(open.clamped, true);
-  assert.equal(appliedMascot(open).x, 634);
-  // The VISIBLE union (contentUnion) stays inside the work area.
-  assert.ok(
-    open.contentUnion.x + open.contentUnion.width <= 800,
-    "visible union clipped at the right edge",
-  );
-  // Close restores the intent anchor exactly.
-  assert.equal(appliedMascot(closed2).x, 640, "close did not restore the anchor");
+  assert.equal(appliedMascot(open).x, 640, "mascot moved on menu open");
+  assert.equal(appliedMascot(closed2).x, 640, "mascot moved on menu close");
+  assert.equal(open.arcPosition, "top"); // preferred side kept
+  assert.deepEqual(open.window, { x: 562, y: 362, width: 252, height: 234 });
   assert.deepEqual(closed2.window, closed1.window);
+  // C2(b): the union is fully inside the window in every state.
+  for (const fit of [closed1, open, closed2]) {
+    for (const side of ["left", "top", "right", "bottom"]) {
+      assert.ok(fit.overflow[side] <= 0, `union clipped on ${side}`);
+    }
+  }
 });
 
 test("delayed size application: defer, then ACK on the next fit", async () => {
@@ -503,7 +504,7 @@ test("combined: edge open + delayed size keeps the intent through the delayed AC
   // delayed size, then closed. The delayed ACK must complete the open
   // operation's bookkeeping, or the clamped transition is misread as a drag
   // and the intent is lost (was 640 -> 626 -> 626). Anchors:
-  // 640 -> 634 (visible-only shift) -> 640.
+  // 640 -> 640 -> 640 (no shift; transparent margins hang off-screen).
   let pos = { x: 540, y: 300 };
   let size = { width: 296, height: 296 };
   let hold = false;

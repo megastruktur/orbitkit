@@ -153,25 +153,23 @@ starter-side implementation, not a library service:
   frame for the compensation.
 
 Both model and controller hold the two invariants hosts need: the mascot's
-applied device anchor is stable across state changes, and the visible
-content union is fully contained in the applied window AND in the monitor
-work area. Anchor policy: the work-area clamp applies to the VISIBLE
-content union, not to the window rect — transparent margins may extend
-past the screen edge, so the mascot does not move when the menu opens at a
-screen edge unless the visible content itself would be cut. **OPEN GAP
-(pending captain decision):** when the visible arc itself overflows the
-screen edge, the mascot still shifts by that overflow (e.g. −6 px at
-radius 96 close to the edge; zero at radius ≤ ~90), so C2(a) zero-drift is
-NOT met on that extreme scenario — the alternative is clipping the visible
-arc, which would break containment; a ruling is required. When the shift
-happens, `clamped: true` is reported, the controller keeps the INTENT
-anchor, and the next fit restores the mascot to it. The pin side follows
-the arc side — arc `top` pins the mascot bottom-centre, arc `bottom` pins
-it top-centre, arc `left` pins it right-centre, arc `right` pins it
-left-centre — so the window always grows AWAY from the mascot (the
-left-side Transcripter arc now fits; mirror the CSS pin accordingly). A
-union extending past the pin edge is refused (`union-extends-past-pin`)
-instead of fitted with a clipping window.
+applied device anchor is stable across state changes — including at screen
+edges and after drags (captain decision 2026-12-07: original C2(a)+(b) hold
+without exceptions) — and the visible content union is fully contained in
+the applied window. **Menu placement at the immovable mascot:** the model
+adaptively picks the K7 arc side — the configured side first, then the
+remaining sides in a stable order — choosing the first side whose visible
+union fits entirely inside the monitor work area; the chosen side is
+returned as `arcPosition` and the host mirrors the CSS pin accordingly
+(pin side follows the arc side). If no side fits on-screen (the mascot is
+parked in a spot smaller than every arc), the configured side is kept: the
+mascot still never moves and the union is still fully inside the window
+(C2(b)); the menu itself may then be cut by the SCREEN edge — the user
+chose that spot, and the contract is window containment, not screen
+containment. The window itself is never clamped into the work area: its
+transparent margins may extend past the screen edge (nothing renders
+there). A union extending past every pin edge is refused
+(`union-extends-past-pin`) instead of fitted with a clipping window.
 
 **Prerequisite for host apps:** `fitContent: true` alone changes nothing natively. The
 host must integrate the controller side as the starter does — the `windowFit` math, the

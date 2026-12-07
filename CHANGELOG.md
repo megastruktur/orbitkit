@@ -15,15 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `createMascotWindowFit` / `createTauriMascotFitWindow` (MEGA-245): the MEGA-240 starter
   model (deterministic union — no DOM measurement) generalized to all four K7 arc sides:
   the mascot pin follows the arc side (top arc → bottom-centre pin, left arc →
-  right-centre pin, …), so the window always grows away from the mascot. Device-px
-  INTEGER math end to end (config conversions rounded outwards once, integral native
-  sizes and positions) with size parity keeps every centred pin on an exact device
-  pixel — the mascot's anchor survives closed→open→closed bit-exact from the first
-  cycle. The work-area clamp applies to the VISIBLE content union: transparent margins
-  may extend past the screen edge; a genuine visible overflow still shifts the mascot
-  minimally (`clamped: true`) — C2(a) zero-drift is NOT met on that extreme scenario
-  (open gap pending captain decision; the alternative is clipping the visible arc).
-  The controller compensates the tao client→outer
+  right-centre pin, …), so the window always grows away from the mascot. Captain
+  decision 2026-12-07: the ORIGINAL C2(a)+(b) hold without exceptions — device-px
+  INTEGER math end to end (integral native sizes and positions) with size parity keeps
+  every centred pin on an exact device pixel, the mascot's screen rect NEVER changes
+  (no clamp shifts, no clipping; transparent window margins may extend past the screen
+  edge), and menu placement adapts: the model picks the first K7 arc side — configured
+  side first — whose visible union fits the monitor work area and returns it as
+  `arcPosition` for the host's CSS pin. The controller compensates the tao client→outer
   shadow offset on every write, keeps
   the original target pending until the reads ACK it (delayed move/size applications
   are picked up, stale/torn reads never rebased away), issues one write pair per fit,

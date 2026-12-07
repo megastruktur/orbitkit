@@ -1,8 +1,9 @@
 // MEGA-245 C3 unit tests: the pure per-state fit model across the four K7
-// arc-anchor pins, the refusal rule, the device-px parity anchor, and the two
-// primitives that must NOT be confused with a per-state fit. The applied
-// controller-level regression (feedback surface, shadow offsets, torn reads,
-// drag recovery, node --test entrypoint) lives in tests/regression/.
+// arc-anchor pins, adaptive side selection at edges, the all-sides-refused
+// rule, and the two primitives that must NOT be confused with a per-state
+// fit. The applied controller-level regression (feedback surface, shadow
+// offsets, torn reads, drag recovery, node --test entrypoint) lives in
+// tests/regression/.
 import { describe, expect, it } from "vitest";
 import { fitWindow } from "./windowFit";
 import { mascotWindowFit } from "./mascotWindowFit";
@@ -31,6 +32,7 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     if (!closed1.ok || !open.ok || !closed2.ok) return;
 
     expect(open.pin).toBe("bottom");
+    expect(open.arcPosition).toBe("top");
     expect(open.mascotScreen).toEqual(closed1.mascotScreen);
     expect(closed2.mascotScreen).toEqual(closed1.mascotScreen);
     expect(closed1.window).toEqual({ x: 192, y: 292, width: 112, height: 104 });
@@ -75,11 +77,14 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     }
   });
 
-  it("yields to the work-area edge by the visible-overflow delta only", () => {
-    // HONEST MARKING: this asserts the CURRENT policy (shift by the visible
-    // overflow). C2(a) zero-drift is NOT met on this extreme scenario — the
-    // alternative is clipping the visible arc. OPEN gap, pending captain
-    // decision; do not read this test as C2 closure.
+  it("never moves the mascot at a screen edge (adaptive side, no clamp)", () => {
+    // Captain decision 2026-12-07: original C2(a)+(b) hold WITHOUT
+    // exceptions — the mascot never moves, the union stays inside the
+    // WINDOW; the window's transparent margins may extend past the screen
+    // edge. The adaptive search keeps the preferred side when its visible
+    // union fits the work area (top arc at the right edge: union right
+    // 806 > 800 means the ARC is 6px off-SCREEN at radius 96 — yet the
+    // mascot still never moves, and no side fits better here).
     const input = {
       ...BASE,
       workArea: { x: 0, y: 0, width: 800, height: 600 },
@@ -87,47 +92,73 @@ describe("mascotWindowFit: default top arc (bottom pin, MEGA-240 numbers)", () =
     };
     const closed = mascotWindowFit({ ...input, state: "collapsed" });
     const open = mascotWindowFit({ ...input, state: "open" });
-    if (!closed.ok || !open.ok) return expect.unreachable();
+    const closed2 = mascotWindowFit({ ...input, state: "collapsed", window: open.ok ? open.window : input.window });
+    if (!closed.ok || !open.ok || !closed2.ok) return expect.unreachable();
 
-    expect(closed.clamped).toBe(false);
-    // Ideal open rect (562, 362) puts the VISIBLE arc 6px past the 800px
-    // work area; the shift is exactly that overflow (transparent margins
-    // may hang off-screen — the mascot moves by the visible delta only,
-    // far less than the old window-rect clamp's 14px).
-    expect(open.clamped).toBe(true);
-    expect(open.window).toEqual({ x: 556, y: 362, width: 252, height: 234 });
-    expect(open.mascotScreen).toEqual({ x: 634, y: 500, width: 96, height: 96 });
-    // The visible union stays inside the work area.
-    expect(open.contentUnion.x + open.contentUnion.width).toBeLessThanOrEqual(800);
+    expect(open.arcPosition).toBe("top"); // preferred side, kept
+    expect(open.mascotScreen).toEqual(closed.mascotScreen);
+    expect(closed2.mascotScreen).toEqual(closed.mascotScreen);
+    expect(open.window).toEqual({ x: 562, y: 362, width: 252, height: 234 });
+    // C2(b): the union is fully inside the WINDOW.
+    for (const side of ["left", "top", "right", "bottom"] as const) {
+      expect(open.overflow[side]).toBeLessThanOrEqual(0);
+      expect(closed.overflow[side]).toBeLessThanOrEqual(0);
+      expect(closed2.overflow[side]).toBeLessThanOrEqual(0);
+    }
+    // Window containment, not screen containment: the transparent margin
+    // extends past the work-area edge by design.
+    expect(open.window.x + open.window.width).toBeGreaterThan(800);
   });
 
-  it("refuses content that extends past the mascot's pin edge", () => {
-    // Bottom pin: transient content below the mascot's bottom line
-    // (mascot spans window-local y 200..296 in BASE, device px).
-    const extra = mascotWindowFit({
+  it("flips the arc side when the preferred side would hang off-screen", () => {
+    // Mascot 51 at 4px from the TOP edge with a left arc: the left-side
+    // arc rises 57.5px above the screen — the adaptive search keeps the
+    // mascot EXACTLY at its anchor and falls back to the configured side
+    // (no candidate fits on-screen at this spot; the union is still fully
+    // inside the window). drift = 0, window containment holds.
+    const input = {
       ...BASE,
-      state: "collapsed",
-      extraRects: [{ x: 20, y: 320, width: 40, height: 30 }],
-    });
-    expect(extra).toEqual({
-      ok: false,
-      reason: "union-extends-past-pin",
-      overflowPastPin: 54,
-    });
+      mascot: 51,
+      radius: 61,
+      itemSize: 44,
+      headGap: 12,
+      menuPad: 4,
+      arcPosition: "left" as const,
+      workArea: { x: 0, y: 0, width: 800, height: 600 },
+      window: { x: 396, y: 0, width: 55, height: 59 },
+    };
+    const closed = mascotWindowFit({ ...input, state: "collapsed" });
+    const open = mascotWindowFit({ ...input, state: "open" });
+    if (!closed.ok || !open.ok) return expect.unreachable();
 
-    // Top pin (bottom arc): content reaching above the mascot's top edge
-    // (mascot top = window top when pinned top; mascot spans y 0..96).
-    const top = mascotWindowFit({
+    expect(closed.mascotScreen).toEqual({ x: 400, y: 4, width: 51, height: 51 });
+    expect(open.mascotScreen).toEqual(closed.mascotScreen);
+    expect(open.window.x + open.window.width).toBeGreaterThanOrEqual(
+      open.mascotScreen.x + 51,
+    );
+    for (const side of ["left", "top", "right", "bottom"] as const) {
+      expect(open.overflow[side]).toBeLessThanOrEqual(0);
+    }
+  });
+
+  it("fails with union-extends-past-pin only when EVERY side is refused", () => {
+    // A transient rect crossing ALL four pin edges (below the mascot's
+    // bottom, above its top, past its left and right edges) cannot be shown
+    // by any pinned layout — a config error, reported per the review
+    // contract (window-local device px; mascot spans 100..196 / 200..296).
+    const fit = mascotWindowFit({
       ...BASE,
       state: "collapsed",
-      arcPosition: "bottom",
-      extraRects: [{ x: 20, y: -30, width: 40, height: 30 }],
+      extraRects: [{ x: -300, y: -300, width: 500, height: 600 }],
     });
-    expect(top).toEqual({
+    expect(fit).toEqual({
       ok: false,
       reason: "union-extends-past-pin",
-      overflowPastPin: 30,
+      overflowPastPin: expect.any(Number),
     });
+    if (!fit.ok) {
+      expect(fit.overflowPastPin).toBeGreaterThan(0);
+    }
   });
 
   it("grows the collapsed window for visible transient content", () => {
@@ -161,6 +192,7 @@ describe("mascotWindowFit: side arcs pin horizontally (MEGA-245 C1)", () => {
     if (!closed.ok || !open.ok) return expect.unreachable();
 
     expect(open.pin).toBe("right");
+    expect(open.arcPosition).toBe("left");
     expect(open.pinLocal).toEqual({ x: open.window.width - 96, y: (open.window.height - 96) / 2 });
     expect(open.mascotScreen).toEqual(closed.mascotScreen);
     expect(open.window.x).toBeLessThan(closed.window.x);

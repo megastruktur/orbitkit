@@ -799,14 +799,6 @@ export function createMascotWindowFit(
         x: read.pos.x - read.outer.x,
         y: read.pos.y - read.outer.y,
       };
-      await options.window.setSize({
-        width: target.width,
-        height: target.height,
-      });
-      await options.window.setPosition({
-        x: target.x - offset.x,
-        y: target.y - offset.y,
-      });
       // Pending tracks the expected CLIENT pair (the reads are client
       // area); the OUTER write is target − shadow offset. It also carries
       // the operation's full layout context (chosen pin included) so a
@@ -818,7 +810,46 @@ export function createMascotWindowFit(
         expectedAfter: { x: result.mascotScreen.x, y: result.mascotScreen.y },
         pinAfter: result.pin,
       };
+      // Recorded BEFORE the first side effect: a write pair can fail
+      // midway (one setter applied, the next rejected) and the controller
+      // state must never forget what was just written.
       pending = operation;
+
+      try {
+        await options.window.setSize({
+          width: target.width,
+          height: target.height,
+        });
+      } catch (error) {
+        // The FIRST setter failed: nothing was applied, the surface is
+        // exactly as the last verified fit left it.
+        pending = null;
+        throw error;
+      }
+      try {
+        await options.window.setPosition({
+          x: target.x - offset.x,
+          y: target.y - offset.y,
+        });
+      } catch (error) {
+        // Partial write: the size applied while the position was
+        // rejected. Roll the surface back to the last VERIFIED geometry
+        // so reality matches `expected` again — the next fit must not
+        // mistake our own torn write for a user drag and rebase the
+        // anchor. If even the rollback is rejected, the operation stays
+        // pending: every further fit honestly defers instead of
+        // inventing an anchor over unverified geometry.
+        try {
+          await options.window.setSize({
+            width: read.size.width,
+            height: read.size.height,
+          });
+          pending = null;
+        } catch {
+          /* keep pending — honest stuck, confirm will defer */
+        }
+        throw error;
+      }
 
       // 5. Verify: reads must reach the requested pair within the budget.
       // Anything else defers — a success is only returned for a VERIFIED

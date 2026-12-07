@@ -318,7 +318,9 @@ async function settleFit(
 
 // Route ALL lifecycle events (fits AND their animations) through one
 // serial queue so ordering is explicit: a close event animates first,
-// then collapses — never back-to-back open → collapse.
+// then collapses — never back-to-back open → collapse. A failed event
+// must NEVER stall the queue: its error is reported, the drain always
+// releases, and the next event still runs.
 const lifecycle: (() => Promise<void>)[] = [];
 let draining = false;
 function enqueue(step: () => Promise<void>): void {
@@ -326,8 +328,22 @@ function enqueue(step: () => Promise<void>): void {
   if (!draining) {
     draining = true;
     void (async () => {
-      while (lifecycle.length) await lifecycle.shift()!();
-      draining = false;
+      try {
+        while (lifecycle.length) {
+          const step = lifecycle.shift()!;
+          try {
+            await step();
+          } catch (error) {
+            // Continuation policy: report the failed event and keep
+            // draining. A rejected fit left the controller consistent
+            // (deferred or rolled back), and queued animations must not
+            // starve behind one rejection.
+            console.error("mascot lifecycle event failed", error);
+          }
+        }
+      } finally {
+        draining = false;
+      }
     })();
   }
 }

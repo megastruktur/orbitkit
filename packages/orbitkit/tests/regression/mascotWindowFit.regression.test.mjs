@@ -1309,7 +1309,7 @@ test("three-way concurrent fits with delayed setters settle cleanly (review rewo
 
 test("a rejected write rejects its fit but never poisons the queue (review rework-12)", async () => {
   const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
-  let failPosition = true;
+  let failPosition = false;
   const surface = {
     async innerPosition() {
       return { ...st.pos };
@@ -1340,6 +1340,12 @@ test("a rejected write rejects its fit but never poisons the queue (review rewor
     confirmAttempts: 3,
   });
 
+  // The reference anchor BEFORE the partial write.
+  const first = await controller.fit("collapsed");
+  assert.equal(first.ok, true);
+  const mascotBefore = { ...first.mascotScreen };
+
+  failPosition = true;
   await assert.rejects(
     controller.fit("open"),
     /surface rejected the position write/,
@@ -1350,4 +1356,156 @@ test("a rejected write rejects its fit but never poisons the queue (review rewor
   assert.equal(next.ok, true, JSON.stringify(next));
   assert.deepEqual(next.applied.position, st.pos);
   assert.deepEqual(next.applied.size, st.size);
+  // C2: the partial write (size applied, position rejected) must NOT be
+  // mistaken for a user drag — the recovered fit holds the ORIGINAL
+  // mascot rect (review probe r13: it used to drift to (520,75)).
+  assert.deepEqual(next.mascotScreen, mascotBefore);
+});
+
+test("rejected FIRST setter: nothing applied, anchor intact, queue alive (review rework-13)", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  let failSize = false;
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      if (failSize) throw new Error("surface rejected the size write");
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  const first = await controller.fit("collapsed");
+  assert.equal(first.ok, true);
+  const mascotBefore = { ...first.mascotScreen };
+
+  failSize = true;
+  await assert.rejects(
+    controller.fit("open"),
+    /surface rejected the size write/,
+  );
+  failSize = false;
+  const retried = await controller.fit("open");
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(retried.mascotScreen.x, mascotBefore.x, "mascot moved after first-setter failure");
+  assert.equal(retried.mascotScreen.y, mascotBefore.y, "mascot moved after first-setter failure");
+
+  const closed = await controller.fit("collapsed");
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.deepEqual(closed.mascotScreen, mascotBefore);
+});
+
+test("rollback failure keeps the controller honest (pending, no fake anchor) (review rework-13)", async () => {
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  let failPosition = true;
+  let setSizeCalls = 0;
+  const surface = {
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      setSizeCalls += 1;
+      if (setSizeCalls === 2) throw new Error("rollback rejected");
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      if (failPosition) throw new Error("position rejected");
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  // open: setSize applies, setPosition rejected, rollback setSize rejected
+  // too -> the fit rejects and the operation stays pending.
+  await assert.rejects(controller.fit("open"), /position rejected/);
+  // Every following fit honestly defers: the torn geometry is never
+  // mistaken for a verified state, and no anchor is invented over it.
+  for (let i = 0; i < 2; i++) {
+    const r = await controller.fit("collapsed");
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.reason, "geometry-unconfirmed");
+  }
+  // Sanity: the surface still carries the torn pair (old pos, open size).
+  assert.equal(st.pos.x, 396);
+  assert.equal(st.size.width, 175);
+  assert.equal(st.size.height, 201);
+});
+
+test("documented lifecycle queue survives a failed event (docs §5.3 algorithm)", async () => {
+  // The reviewer's probe extracts the ENQUEUE FUNCTION FROM THE MARKDOWN
+  // and executes it verbatim — this regression pins the documented
+  // algorithm itself, not a rewritten copy.
+  const fs = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const docPath = new URL("../../../../docs/platforms/windows.md", import.meta.url);
+  const doc = fs.readFileSync(fileURLToPath(docPath), "utf8");
+  const start = doc.indexOf("const lifecycle:");
+  const end = doc.indexOf("// A menu-open event");
+  assert.ok(start >= 0 && end > start, "docs lifecycle queue block not found");
+  const { stripTypeScriptTypes } = await import("node:module");
+  const source = stripTypeScriptTypes(doc.slice(start, end));
+
+  const errors = [];
+  const onUnhandled = (e) => errors.push(String(e));
+  process.on("unhandledRejection", onUnhandled);
+  const realConsoleError = console.error;
+  console.error = () => {}; // the drain reports failures via console.error
+  try {
+    const enqueue = Function(source + ";return enqueue;")();
+    const ran = [];
+    enqueue(async () => {
+      ran.push("first");
+      throw new Error("event failed");
+    });
+    enqueue(async () => {
+      ran.push("second");
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // The drain released after the failure: this event starts at once.
+    enqueue(async () => {
+      ran.push("third");
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran, ["first", "second", "third"]);
+    assert.deepEqual(errors, [], "no unhandled rejections from the drain");
+  } finally {
+    console.error = realConsoleError;
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

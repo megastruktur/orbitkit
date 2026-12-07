@@ -833,20 +833,29 @@ export function createMascotWindowFit(
         });
       } catch (error) {
         // Partial write: the size applied while the position was
-        // rejected. Roll the surface back to the last VERIFIED geometry
-        // so reality matches `expected` again — the next fit must not
-        // mistake our own torn write for a user drag and rebase the
-        // anchor. If even the rollback is rejected, the operation stays
-        // pending: every further fit honestly defers instead of
-        // inventing an anchor over unverified geometry.
+        // rejected. Roll the surface back to the last VERIFIED geometry —
+        // as its own CONFIRMABLE operation: the setter resolving is not
+        // an ACK (the window manager may apply the size late), so the
+        // rollback stays pending until the reads show the restored pair.
+        // Until then every further fit honestly defers; completing the
+        // ACK keeps intent/expected/pin exactly as the last verified fit
+        // left them (never a drag rebase over our own torn write, never
+        // a success with a new anchor).
+        pending = {
+          pos: { x: read.pos.x, y: read.pos.y },
+          size: { width: read.size.width, height: read.size.height },
+          intentAfter: { ...intent },
+          expectedAfter: { ...expected },
+          pinAfter: lastPin,
+        };
         try {
           await options.window.setSize({
             width: read.size.width,
             height: read.size.height,
           });
-          pending = null;
         } catch {
-          /* keep pending — honest stuck, confirm will defer */
+          // Rollback rejected outright: pending stays — honest stuck,
+          // confirm will defer until the surface recovers.
         }
         throw error;
       }

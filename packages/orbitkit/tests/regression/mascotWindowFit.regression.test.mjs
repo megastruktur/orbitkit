@@ -1509,3 +1509,166 @@ test("documented lifecycle queue survives a failed event (docs §5.3 algorithm)"
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("accepted-but-delayed rollback: honest defer, then retry/close hold the anchor (review rework-14)", async () => {
+  // Review probe r14 FIFO: the rollback setSize RESOLVES but lands late.
+  // The rollback must be its own confirmable pending state — the next fit
+  // defers until the reads show the restored pair, and the recovered
+  // anchor is the ORIGINAL mascot rect (never (520,75)).
+  const st = { pos: { x: 396, y: 0 }, size: { width: 55, height: 59 } };
+  let failPosition = false;
+  let expectRollback = false;
+  let rollbackQueued = null;
+  const surface = {
+    settle: () => {
+      if (rollbackQueued) {
+        st.size = { ...rollbackQueued };
+        rollbackQueued = null;
+      }
+    },
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 800, height: 600 };
+    },
+    async setSize(s) {
+      if (expectRollback) {
+        rollbackQueued = { ...s }; // accepted, applied later (FIFO)
+        expectRollback = false;
+        return;
+      }
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      if (failPosition) {
+        expectRollback = true;
+        throw new Error("position rejected");
+      }
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 3,
+  });
+
+  const first = await controller.fit("collapsed");
+  assert.equal(first.ok, true);
+  const mascotBefore = { ...first.mascotScreen };
+  assert.deepEqual(mascotBefore, { x: 400, y: 4, width: 51, height: 51 });
+
+  // open: resize applied (175x201), move rejected, rollback accepted but
+  // NOT applied yet.
+  failPosition = true;
+  await assert.rejects(controller.fit("open"), /position rejected/);
+  failPosition = false; // only the ONE move write fails in this scenario
+  assert.equal(st.size.width, 175); // torn pair still on the surface
+  assert.ok(rollbackQueued, "rollback was not accepted");
+
+  // Retry while the rollback has not landed: honest defer, no writes, no
+  // rebase (the surface stays untouched).
+  const deferred = await controller.fit("collapsed");
+  assert.deepEqual(deferred, { ok: false, reason: "geometry-unconfirmed" });
+  assert.equal(st.pos.x, 396);
+  assert.equal(st.size.width, 175);
+
+  // The delayed rollback lands; the same retry now ACKs it and recovers
+  // the ORIGINAL mascot rect.
+  surface.settle();
+  assert.equal(st.size.width, 55);
+  const retry = await controller.fit("collapsed");
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.deepEqual(retry.mascotScreen, mascotBefore);
+
+  // And the next open/close cycle keeps holding it.
+  const open = await controller.fit("open");
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.deepEqual(open.mascotScreen, mascotBefore);
+  const close = await controller.fit("collapsed");
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.deepEqual(close.mascotScreen, mascotBefore);
+});
+
+test("delayed rollback at scale 1.5: anchor survives open-reject -> settle -> retry -> close", async () => {
+  const st = { pos: { x: 60, y: 675 }, size: { width: 82, height: 88 } };
+  let failPosition = false;
+  let expectRollback = false;
+  let rollbackQueued = null;
+  const surface = {
+    settle: () => {
+      if (rollbackQueued) {
+        st.size = { ...rollbackQueued };
+        rollbackQueued = null;
+      }
+    },
+    async innerPosition() {
+      return { ...st.pos };
+    },
+    async outerPosition() {
+      return { ...st.pos };
+    },
+    async innerSize() {
+      return { ...st.size };
+    },
+    async scaleFactor() {
+      return 1.5;
+    },
+    async workArea() {
+      return { x: 0, y: 0, width: 1200, height: 900 };
+    },
+    async setSize(s) {
+      if (expectRollback) {
+        rollbackQueued = { ...s };
+        expectRollback = false;
+        return;
+      }
+      st.size = { ...s };
+    },
+    async setPosition(p) {
+      if (failPosition) {
+        expectRollback = true;
+        throw new Error("position rejected");
+      }
+      st.pos = { ...p };
+    },
+  };
+  const controller = createMascotWindowFit({
+    window: surface,
+    config: { mascot: 51, radius: 61, itemSize: 44, headGap: 12, menuPad: 4, arcPosition: "left" },
+    confirmAttempts: 2,
+  });
+
+  const first = await controller.fit("collapsed");
+  assert.equal(first.ok, true);
+  const mascotBefore = { x: first.mascotScreen.x, y: first.mascotScreen.y };
+  const posAfterFirst = { ...st.pos };
+
+  failPosition = true;
+  await assert.rejects(controller.fit("open"), /position rejected/);
+  failPosition = false; // only the ONE move write fails in this scenario
+  const deferred = await controller.fit("collapsed");
+  assert.deepEqual(deferred, { ok: false, reason: "geometry-unconfirmed" });
+  assert.deepEqual(st.pos, posAfterFirst); // untouched while the rollback is in flight
+
+  surface.settle();
+  const retry = await controller.fit("collapsed");
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.deepEqual(
+    { x: retry.mascotScreen.x, y: retry.mascotScreen.y },
+    mascotBefore,
+  );
+  const close = await controller.fit("collapsed");
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.deepEqual({ x: close.mascotScreen.x, y: close.mascotScreen.y }, mascotBefore);
+});

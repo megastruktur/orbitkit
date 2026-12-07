@@ -106,9 +106,11 @@ export interface ResolvedMenuAngles {
  * For `layout: "arc"`:
  *   startAngle = centre - span/2
  *   endAngle = centre + span/2
- * For `layout: "arc-anchor"` (K7): same top-centred arc as `"arc"` with
- * `position: "top"`; the anchor placement itself is handled by
- * `resolveMenuOrigin` against the mascot bounds.
+ * For `layout: "arc-anchor"` (K7): same arc as `"arc"` — the configured
+ * `arc.position` (default `"top"`) selects the centre; the anchor
+ * placement itself is handled by `resolveMenuOrigin` against the mascot
+ * bounds. The adaptive fit flips the side near screen edges, so the side
+ * must follow `arc.position` (MEGA-245).
  * Defaults:
  *   position: "top" (-90)
  *   span: 180
@@ -121,7 +123,10 @@ export function resolveMenuAngles(
   menu?: MenuAngleResolutionInput | null
 ): ResolvedMenuAngles {
   if (menu?.layout === "arc" || menu?.layout === "arc-anchor") {
-    const position = menu.layout === "arc-anchor" ? "top" : menu.arc?.position ?? "top";
+    // MEGA-245: arc-anchor follows the configured side too — the adaptive
+    // fit flips the side near screen edges and the angles must render the
+    // arc on that side (bottom arc: 0..180 below the anchor, etc.).
+    const position = menu.arc?.position ?? "top";
     const span = menu.arc?.span ?? 180;
 
     let centre: number;

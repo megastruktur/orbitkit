@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`<RadialMenu layout="arc-anchor">` follows the configured arc side**
+  (MEGA-245 proving finding): the K7 menu hardcoded a top arc —
+  `resolveMenuAngles` and the container origin pinned `position: "top"`
+  and `withDefaults` dropped `arc.position`/`arc.span` for the layout —
+  so an adaptive `createMascotWindowFit` flip (e.g. `bottom` at the top
+  screen edge) rendered the arc upward over the mascot and clipped items
+  past the window edge. `arc-anchor` now normalizes and honours
+  `arc.position`/`arc.span` (default stays `"top"`); hosts feed the
+  returned `arcPosition` back into `menu.arc.position` alongside the CSS
+  pin (docs §5.2/§5.3 updated).
+
 ### Added
 
 - **Per-state mascot window fit as a library API (`@orbitkit/ui`)** — `mascotWindowFit` /

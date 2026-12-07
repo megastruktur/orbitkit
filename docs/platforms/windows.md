@@ -161,7 +161,11 @@ adaptively picks the K7 arc side — the configured side first, then the
 remaining sides in a stable order — choosing the first side whose visible
 union fits entirely inside the monitor work area; the chosen side is
 returned as `arcPosition` and the host mirrors the CSS pin accordingly
-(pin side follows the arc side). If no side fits on-screen — the mascot is
+(pin side follows the arc side) and keeps the menu's `arc.position` in
+sync — `<RadialMenu layout="arc-anchor">` renders the arc on the
+configured side (it defaults to `"top"`), so an adaptive flip only shows
+the menu on the right side if the host feeds `arcPosition` back into the
+menu config. If no side fits on-screen — the mascot is
 parked in a spot smaller than every arc — the fit **fails honestly** with
 `{ ok: false, reason: "placement-impossible", arcPosition,
 visibleOffScreen }`: nothing is written, the mascot never moves, and the
@@ -295,8 +299,12 @@ async function settleFit(
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await fit.fit(state, extraRects);
     if (r.ok) {
-      // Apply the CHOSEN layout on EVERY success, then the menu state.
+      // Apply the CHOSEN layout on EVERY success, then the menu state:
+      // the CSS pin mirrors the side AND the menu config follows it, so
+      // <RadialMenu layout="arc-anchor"> renders the arc on the chosen
+      // side (it reads menu.arc.position; MEGA-245).
       setMascotCssPin(r.arcPosition); // e.g. bottom arc -> left:50%; top:0
+      setMenuArcSide(r.arcPosition); // menu.arc.position = same side
       if (state === "open") showMenu();
       else hideMenu();
       return true;
